@@ -93,15 +93,11 @@ class AttentionBase(nn.Module):
         self.x_norm = nn.LayerNorm(normalized_shape=self.d_model)
         self.attn_out_norm = nn.LayerNorm(normalized_shape=self.d_model)
 
-        # dropout
-        self.dropout_fn = nn.Dropout(p=self.dropout_prob)
-
         # ffn
         self.ffn = nn.Sequential(
             nn.Linear(in_features=self.d_model, out_features=self.ffn_dim),
             nn.GELU(),
             nn.Linear(in_features=self.ffn_dim, out_features=self.d_model),
-            self.dropout_fn,
         )
 
     def pre_check_input_(self, x: torch.Tensor) -> None:
