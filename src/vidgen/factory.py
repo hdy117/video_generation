@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
-from vidgen.config import DataConfig, DatasetConfig
+from vidgen.config import (
+    ClipTextConfig,
+    DataConfig,
+    DatasetConfig,
+    LatentCacheConfig,
+    WanVaeConfig,
+)
 from vidgen.data.captions import CaptionBank
 from vidgen.data.download import DatasetDownloader
 from vidgen.data.exporter import ClipFileExporter
 from vidgen.data.frame_sampling import TemporalSampler
 from vidgen.data.frame_transform import FrameResizer
+from vidgen.data.latent_cache import LatentCachePipeline
 from vidgen.data.pipeline import PreprocessPipeline
 from vidgen.data.preprocess import ClipPreprocessor
 from vidgen.data.report import MetaWriter
 from vidgen.data.scanner import DatasetScanner
 from vidgen.data.selection import DurationSelector
+from vidgen.models.clip_text_encoder import ClipTextEncoder
+from vidgen.models.wan_vae import (
+    WanVaeAdapter,
+    load_wan_vae_module,
+    resolve_dtype,
+)
 from vidgen.utils.preview import DataPreviewWriter
 from vidgen.utils.video_io import AvVideoReader
 
@@ -23,6 +36,46 @@ def build_downloader(config: DatasetConfig) -> DatasetDownloader:
         repo_id=config.repo_id,
         local_dir=config.raw_dir,
         allow_patterns=config.allow_patterns,
+    )
+
+
+def build_wan_vae(config: WanVaeConfig) -> WanVaeAdapter:
+    """Construct the frozen Wan2.1 VAE adapter from Wan's own checkpoint."""
+    module = load_wan_vae_module(config.vae_module_path)
+    dtype = resolve_dtype(config.dtype)
+    wrapper = module.WanVAE(
+        z_dim=config.z_dim,
+        vae_pth=str(config.vae_checkpoint),
+        dtype=dtype,
+        device=config.device,
+    )
+    return WanVaeAdapter(
+        wrapper.model,
+        wrapper.scale,
+        device=config.device,
+        dtype=dtype,
+        z_dim=config.z_dim,
+    )
+
+
+def build_clip_text_encoder(config: ClipTextConfig) -> ClipTextEncoder:
+    """Construct the frozen CLIP text tower from its config."""
+    return ClipTextEncoder(
+        config.model_dir,
+        device=config.device,
+        dtype=resolve_dtype(config.dtype),
+        max_length=config.max_length,
+    )
+
+
+def build_latent_cache_pipeline(
+    config: LatentCacheConfig,
+) -> LatentCachePipeline:
+    """Wire the offline latent + text cache pipeline from its config."""
+    return LatentCachePipeline(
+        config=config,
+        vae=build_wan_vae(config.vae),
+        text_encoder=build_clip_text_encoder(config.text),
     )
 
 

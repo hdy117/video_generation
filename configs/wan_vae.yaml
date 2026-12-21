@@ -1,0 +1,5 @@
+vae_checkpoint: vae/wan2.1/ckpt/Wan2.1_VAE.pth
+vae_module_path: vae/wan2.1/wan/modules/vae.py
+z_dim: 16
+device: cuda
+dtype: bfloat16

@@ -8,13 +8,13 @@
 
 - 硬件：单卡 RTX 5080 **Laptop**，16,303 MiB VRAM，`sm_120`，130 W 功耗墙。
 - 软件：Python 3.12，PyTorch 2.13.0+cu130，torchvision 0.28，transformers 5.14，ffmpeg 8.0.1。
-- 当前阶段：设计文档已写，尚未开始实现（见 `docs/plan.md`）。
+- 当前阶段：数据阶段已实现；VAE 固定为 frozen Wan2.1 VAE（`WanVaeAdapter` 已接入）；DiT/训练阶段尚未开始（见 `docs/plan.md`）。
 
 ## 1. 不可违反的约束
 
-1. **From scratch**：不得使用任何预训练 video model 或 VAE 权重。允许使用 frozen CLIP text encoder 做条件、VGG/LPIPS 做 loss；所有 pretrained 组件必须在 `docs/design.md` 中列明。
-2. **v1 数据规格**：160×120（源 320×240 resize），10 Hz，50 帧（5 秒），text-conditional；短于 5 秒的 clip 丢弃，不 pad。模型层的 latent/token 表需按此重算（见 `docs/design.md` 顶部变更说明）。
-3. **只走 latent diffusion**：tiny 3D VAE + latent DiT。不要在 128×128×50 上做 pixel-space full-attention DiT（token 数不可接受）。
+1. **DiT from scratch，VAE 用预训练**：DiT 从零训练；VAE 固定使用 frozen Wan2.1 VAE 权重（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `src/vidgen/models/wan_vae.py` 的 `WanVaeAdapter` 接入，**不修改 `vae/wan2.1/` 源码**）。允许使用 frozen CLIP text encoder 做条件、VGG/LPIPS 做 loss；所有 pretrained 组件必须在 `docs/design.md` 中列明。
+2. **v1 数据规格**：160×120（源 320×240 resize），10 Hz，50 帧（5 秒），text-conditional；短于 5 秒的 clip 丢弃，不 pad。模型层的 latent/token 表需按此重算（见 `docs/design.md` 顶部变更说明）。**Wan2.1 VAE 要求帧数满足 `T = 4k + 1`（且 `H % 8 == 0`、`W % 8 == 0`）**；数据 50 帧编码前裁成 49 帧（丢最后一帧），或训练时用合法帧数（如 49/53），不满足时 adapter 抛 `ValueError`。
+3. **只走 latent diffusion**：frozen Wan2.1 VAE + latent DiT。不要在 pixel-space 上做 full-attention DiT（token 数不可接受）。
 4. **数据**：`MTEB/UCF101-51VA`（ModelScope，5.4 GB）。仅研究/学习用途，不得再分发原始视频；`data/` 加入 `.gitignore`。
 5. **16 GB VRAM 是硬边界**：任何新配置先跑 `scripts/bench.py`；OOM 时按 `docs/design.md` 第 6.3 节的降级阶梯处理。
 6. **不主动 commit / push**，除非用户明确要求。
@@ -137,18 +137,72 @@ trainer.fit()
 
 ## 3. 固定架构（v1）
 
-> **注意：** 下表按 128×128 编写。2026-12-06 数据改为 160×120 后，VAE latent 为 `[B,8,25,15,20]`；2×2 patch 不整除 15，DiT token 数需重算。模型配置在重新 `bench.py` 后再定稿。
+> **注意：** 下表部分内容（DiT token 数、VAE 细节）仍按旧 128×128 + 自训 tiny VAE 编写。现 VAE 固定为 frozen Wan2.1 VAE：160×120、T=49（`T % 4 == 1`）时 latent 为 `[B, 16, 13, 15, 20]`；2×2 patch 不整除 15，DiT token 数需重算（latent height pad 到 16 后为 13×8×10 = 1,040 tokens）。模型配置在重新 `bench.py` 后再定稿。
 
 | 组件 | 规格 |
 |---|---|
-| 分辨率 / 帧率 / 长度 | 128×128 / 10 Hz / 50 帧 |
-| VAE | 3D causal，spatial 8×，temporal 2×，8 latent channels，base 64 |
-| Latent | `[B, 8, 25, 16, 16]` |
-| DiT | patch 1×2×2，1,600 tokens，d=384，12 blocks，6 heads，cross-attn to text |
+| 分辨率 / 帧率 / 长度 | 160×120 / 10 Hz / 50 帧（编码前裁成 49 帧） |
+| VAE | frozen Wan2.1 VAE：3D causal，spatial 8×，temporal 4×，16 latent channels，126.9M 参数，bf16 autocast（权重 fp32 冻结） |
+| Latent | 160×120、T=49 → `[B, 16, 13, 15, 20]`（已按 Wan mean/std 标准化） |
+| DiT | patch 1×2×2，1,600 tokens（待按新 latent 重算），d=384，12 blocks，6 heads，cross-attn to text |
 | 条件 | frozen CLIP ViT-B/32，`[B, 77, 512]` → 384；10% prompt dropout；CFG 3–5 |
 | Diffusion | rectified flow：`x_t=(1-t)x_0+t x_1`，目标 `x_1-x_0`，Euler 25–50 steps |
 | Caption | 51 类 canonical English description + 5–8 templates |
-| 参数量 | VAE ~12–18M；DiT ~30M |
+| 参数量 | VAE 126.9M（冻结）；DiT ~30M |
+
+**Wan2.1 VAE 接入约定：**
+
+- 配置 `configs/wan_vae.yaml`（`WanVaeConfig`）；构造走 `factory.build_wan_vae`。
+- 接口：`encode(video: float [B, 3, T, H, W] ∈ [-1, 1]) → latent [B, 16, (T-1)//4+1, H/8, W/8]`；`decode` 反向并 clamp 到 `[-1, 1]`。
+- **帧数硬约束：`T = 4k + 1`（k ≥ 0），即 1, 5, 9, 13, …, 49, 53, …；同时 `H % 8 == 0`、`W % 8 == 0`。** 不满足时 adapter 抛 `ValueError`（Wan 原生 encoder 按 1, 4, 4, … 分块，会静默丢帧：实测 T=50 丢掉第 50 帧）。latent 时间长度为 `(T-1)//4 + 1 = k + 1`：T=49 → 13，T=53 → 14。
+- 数据：50 帧 clip 编码前裁成 49 帧（丢弃最后一帧），latent 为 `[B, 16, 13, 15, 20]`。
+- 加载：`importlib` 按路径加载 `vae/wan2.1/wan/modules/vae.py`，不触发 `wan/__init__.py` 的重型导入；不改 `vae/wan2.1/` 任何文件。
+- 实测（160×120、49 帧、RTX 5080 Laptop）：encode+decode peak VRAM ~0.92 GB，PSNR ~34.9 dB，bf16 下单条 encode ~0.18 s / decode ~0.26 s。
+
+## 3.1 工作流：预处理 → Latent/Text Cache → DiT（线框图）
+
+> 目标：训练前把所有视频和文本一次性编码成 latent / embedding 落盘，训练循环只读 memmap，不再跑 VAE / CLIP。
+
+```text
+阶段 1：数据预处理（已实现）
+  MTEB/UCF101-51VA parquet
+    ──decode / 10Hz / resize 160×120──► data/processed/ucf101_51va/
+         train.npy [3275, 50, 120, 160, 3] uint8
+         test.npy  [1222, 50, 120, 160, 3] uint8
+         captions.json (51 类 × 7 prompts) / *_labels.npy / meta.json
+                            │
+阶段 2：Latent & Text Cache（已实现，scripts/cache_latents.py，离线一次）
+                            ▼
+  video [N,50,120,160,3] uint8
+    │ 裁成 49 帧 (T = 4k+1) → [-1,1] → [N,3,49,120,160]
+    ▼
+  frozen Wan2.1 VAE encode (bf16, no grad)
+    ▼
+  latents_{split}.npy  [N, 16, 13, 15, 20] fp16 memmap
+  {split}_labels.npy   拷贝自源数据
+
+  captions.json 357 条 prompts + "" → 358 条
+    │ tokenize max_length=77
+    ▼
+  frozen CLIP ViT-B/32 text tower
+    ▼
+  text_embeds.npy  [358, 77, 512] fp16
+  text_mask.npy    [358, 77]      uint8
+  text_index.json  class → prompt rows（第 357 行 = "" 供 CFG）
+  cache_meta.json  配置 / counts / latent per-channel mean·std
+                            │
+阶段 3：DiT + Flow Matching（下一步，尚未实现）
+                            ▼
+  Dataset 只读 memmap：latent [B,16,13,15,20] + text [B,77,512] (+mask)
+```
+
+**Cache 约定：**
+
+- 配置 `configs/latent_cache.yaml`（`LatentCacheConfig`，含嵌套 `vae` / `text` 段）；构造走 `factory.build_latent_cache_pipeline`。
+- 输出目录 `data/latents/ucf101_51va/`（`output_dir` 可配）；写入用 `MemmapArrayWriter`（tmp 文件 + compact）。
+- `encode_frames` 必须满足 `T % 4 == 1`（默认 49）；源数组帧数不足或为空时抛错，不产出半成品。
+- 文本行顺序：按 `captions.json` 的 `class_names` 依次排列每个类的 prompts，最后一行是空串 `""`（`unconditional_row`），供 CFG 使用。
+- 训练阶段只读缓存：`text_index.json` 提供每个类对应的 embedding 行号。
 
 ## 4. 仓库结构
 
@@ -160,19 +214,19 @@ video_generation/
 │   ├── design.md
 │   ├── plan.md
 │   ├── 01-data.md
-│   ├── 02-vae.md
+│   ├── 02-latent-cache.md
 │   ├── 03-diffusion.md
 │   ├── 04-training.md
 │   └── 05-results.md
 ├── configs/
 │   ├── data_ucf101_51va.yaml
-│   ├── vae3d_128.yaml
+│   ├── wan_vae.yaml
+│   ├── latent_cache.yaml
 │   └── dit_flow_128x50.yaml
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
 │   ├── bench.py
-│   ├── train_vae.py
 │   ├── cache_latents.py
 │   ├── train_dit.py
 │   ├── sample.py
@@ -185,12 +239,13 @@ video_generation/
 │   │   ├── sampler.py
 │   │   └── text_encoder.py
 │   ├── models/                 # implementations
-│   │   ├── vae3d.py
-│   │   ├── dit.py
+│   │   ├── wan_vae.py
 │   │   ├── clip_text_encoder.py
+│   │   ├── dit.py
 │   │   └── flow.py
 │   ├── data/
 │   │   ├── dataset.py
+│   │   ├── latent_cache.py
 │   │   ├── preprocess.py
 │   │   └── captions.py
 │   ├── training/
@@ -205,6 +260,8 @@ video_generation/
 │   ├── factory.py              # build_* from config
 │   └── utils/
 │       ├── video_io.py
+│       ├── memmap_writer.py
+│       ├── dtypes.py
 │       ├── logging.py
 │       ├── checkpoint.py
 │       └── seed.py
@@ -223,10 +280,11 @@ video_generation/
 python scripts/download_dataset.py --config configs/data_ucf101_51va.yaml
 python scripts/preprocess.py --config configs/data_ucf101_51va.yaml
 
+# Latent / Text cache（VAE、CLIP 冻结，离线一次）
+python scripts/cache_latents.py --config configs/latent_cache.yaml
+
 # 训练
-python scripts/bench.py --config configs/vae3d_128.yaml
-python scripts/train_vae.py --config configs/vae3d_128.yaml
-python scripts/cache_latents.py --config configs/vae3d_128.yaml
+python scripts/bench.py --config configs/wan_vae.yaml
 python scripts/train_dit.py --config configs/dit_flow_128x50.yaml
 
 # 采样 / 评估
@@ -242,8 +300,8 @@ pytest tests/ -q
 ## 6. 训练协议（gate 顺序）
 
 1. `bench.py`：测 peak VRAM / step time，确定 batch。
-2. 数据预处理：可视化检查 10 Hz 采样和 128×128 crop。
-3. VAE：先在 8 clips 上过拟合，再全量训练；recon PSNR ≥ 24 dB 才继续。
+2. 数据预处理：可视化检查 10 Hz 采样和 160×120 resize。
+3. VAE：使用 frozen Wan2.1 VAE，不训练；用 `WanVaeAdapter` 在 8 clips 上做 encode→decode 重建检查（实测 160×120/49 帧 PSNR ≈ 34.9 dB，参考门槛 ≥ 24 dB）后才继续。
 4. Latent cache：检查均值/方差、无 NaN。
 5. DiT overfit 8 clips：loss 明显下降、能重建这 8 个 clip，才允许全量训练。
 6. 全量 DiT：每 5k steps 采样固定 prompt；记录 metrics。
@@ -253,9 +311,9 @@ pytest tests/ -q
 
 ## 7. 当前状态与下一步
 
-- 状态：设计文档已写，尚未开始实现。
-- 下一步：M0（项目骨架 + interfaces/factory + 依赖 + bench）。
-- 待验证：≥5s clip 数量、parquet video 解码路径、VAE/DiT 实际 VRAM 与 step time。
+- 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`src/vidgen/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`src/vidgen/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`src/vidgen/data/latent_cache.py` + `scripts/cache_latents.py`）；DiT/训练阶段尚未开始。
+- 下一步：DiT + flow matching 训练（读 `data/latents/ucf101_51va/` 缓存）。
+- 待验证：DiT 实际 VRAM 与 step time（先跑 `scripts/bench.py`）。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考

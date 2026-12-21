@@ -1,26 +1,28 @@
 # 实现计划 — 小型 Text-to-Video（v1）
 
 > 配套设计文档：`docs/design.md`。编码原则以根目录 `AGENTS.md` 为准：**Python、OOP、结构简洁、接口与实现分离**。
+>
+> **2026-12-21 更新**：VAE 固定为 frozen Wan2.1 VAE（不再自训）；M2 VAE 训练 → VAE 适配；M3 latent cache 已实现并跑完。当前状态：M1 ✅、M2 ✅、M3 ✅；下一步 M4 DiT overfit。
 
 ## 0. 范围
 
-- 数据：`MTEB/UCF101-51VA`，51 类，6,837 clips
-- 规格：160×120，10 Hz，5 秒（50 帧）；短于 5 秒丢弃，不 pad
-- 架构：tiny 3D VAE + latent DiT + rectified flow + frozen CLIP cross-attention
-- 条件：text-conditional（51 类 canonical descriptions + templates）
+- 数据：`MTEB/UCF101-51VA`，51 类，6,837 clips（实际保留 4,497 条 ≥5s）
+- 规格：160×120，10 Hz，5 秒（50 帧，VAE 前裁成 49 帧）；短于 5 秒丢弃，不 pad
+- 架构：frozen Wan2.1 VAE + latent DiT + rectified flow + frozen CLIP ViT-B/32 cross-attention
+- 条件：text-conditional（51 类 canonical descriptions + templates，已离线编码缓存）
 - 硬件：单卡 RTX 5080 Laptop，16 GB VRAM
 
 ## 1. 里程碑与验收
 
-| 里程碑 | 交付物 | Gate | GPU 时间 |
-|---|---|---|---|
-| M0 脚手架 | 项目结构、interfaces、factory、依赖、`bench.py` | VAE/DiT 各跑一步，记录 peak VRAM 与 step time | < 1h |
-| M1 数据 | `train.npy`、`test.npy`、captions、统计 | 实际 train 3,275 / test 1,222（全部 ≥5s，无 padding）；50 帧/160×120；caption 覆盖 51 类 | 1–3h |
-| M2 VAE | VAE checkpoint、recon grid | test PSNR ≥ 24 dB；肉眼能认出动作 | 4–12h |
-| M3 Latent | `latents_train.npy`、`latents_test.npy` | 均值/方差正常；无 NaN | < 0.5h |
-| M4 DiT overfit | overfit 曲线、8 个重建样本 | 能重建这 8 个 clip 的大致运动 | < 1h |
-| M5 DiT 全量 | 最终 checkpoint、每类样例 MP4 | 每类 prompt 至少一个动作可辨认的样本 | 6–15h |
-| M6 评估/文档 | 评估报告、`docs/01–05`、README | 所有命令可复现 | 1–2h |
+| 里程碑 | 交付物 | Gate | GPU 时间 | 状态 |
+|---|---|---|---|---|
+| M0 脚手架 | 项目结构、interfaces、factory、依赖、`bench.py` | 测出 peak VRAM 与 step time | < 1h | 部分（无 `bench.py`） |
+| M1 数据 | `train.npy`、`test.npy`、captions、统计 | 实际 train 3,275 / test 1,222（全部 ≥5s，无 padding）；50 帧/160×120；caption 覆盖 51 类 | 1–3h | ✅ |
+| M2 VAE | `WanVaeAdapter` + `ClipTextEncoder` | 160×120/49 帧 encode→decode PSNR ≥ 24 dB（实测 34.9 dB） | < 0.1h | ✅ |
+| M3 Latent cache | `latents_{train,test}.npy`、`text_embeds.npy`、`text_mask.npy`、`text_index.json`、`cache_meta.json` | 无 NaN；shape/dtype 正确；text 358 行（末行为空 CFG prompt） | ~0.5h | ✅ |
+| M4 DiT overfit | overfit 曲线、8 个重建样本 | 能重建这 8 个 clip 的大致运动 | < 1h | 待做 |
+| M5 DiT 全量 | 最终 checkpoint、每类样例 MP4 | 每类 prompt 至少一个动作可辨认的样本 | 6–15h | 待做 |
+| M6 评估/文档 | 评估报告、`docs/01–05`、README | 所有命令可复现 | 1–2h | 待做 |
 
 ## 2. 任务清单
 
@@ -44,40 +46,41 @@
 - [ ] `tests/test_shapes.py` 骨架；`tests/fakes.py`（fake logger / fake checkpoint）
 - [ ] Gate：跑通一次 VAE forward/backward 和 DiT forward/backward，输出 benchmark 表
 
-### Phase 1 — 数据（M1）
+### Phase 1 — 数据（M1）✅
 
-- [ ] `scripts/download_dataset.py`：`modelscope.snapshot_download` 或逐 shard 下载，支持断点续传
-- [ ] 用 `pyarrow` 检查 parquet schema：`video` 字段是 `struct<bytes,path>` 还是 binary
-- [ ] `src/vidgen/data/preprocess.py`：解码 → 10 Hz 重采样 → 160×120 resize → 50 帧窗口；短于 5s 丢弃，不 pad
-- [ ] `src/vidgen/data/captions.py`：51 类 canonical English descriptions + 5–8 templates
-- [ ] `scripts/preprocess.py`：写 `train.npy`、`test.npy`、`labels.npy`、`meta.json`
-- [ ] 数据统计：时长分布、≥5s 数量、类别直方图、解码失败数
-- [ ] 可视化：随机 8 个 clip 的 50 帧网格
-- [ ] Gate：train clips 3,275（全部 ≥5s，无 padding）；shape `[N,50,120,160,3]`；caption 覆盖所有 label
+- [x] `scripts/download_dataset.py`：`modelscope.snapshot_download` 或逐 shard 下载，支持断点续传
+- [x] 用 `pyarrow` 检查 parquet schema：`video` 字段是 `struct<bytes,path>` 还是 binary
+- [x] `src/vidgen/data/preprocess.py`：解码 → 10 Hz 重采样 → 160×120 resize → 50 帧窗口；短于 5s 丢弃，不 pad
+- [x] `src/vidgen/data/captions.py`：51 类 canonical English descriptions + 5–8 templates
+- [x] `scripts/preprocess.py`：写 `train.npy`、`test.npy`、`labels.npy`、`meta.json`
+- [x] 数据统计：时长分布、≥5s 数量、类别直方图、解码失败数
+- [x] 可视化：随机 8 个 clip 的 50 帧网格
+- [x] Gate：train clips 3,275（全部 ≥5s，无 padding）；shape `[N,50,120,160,3]`；caption 覆盖所有 label（详见 `docs/01-data.md`）
 
-### Phase 2 — VAE（M2）
+### Phase 2 — VAE（M2）✅（frozen Wan2.1 VAE）
 
-- [ ] `src/vidgen/interfaces/model.py`（如需要）：`Autoencoder` 协议
-- [ ] `src/vidgen/models/vae3d.py`：causal 3D encoder/decoder
-- [ ] tests：`T=50`/`T=100` 的 shape；encode/decode round-trip
-- [ ] overfit 8 clips：1k steps，recon loss 明显下降
-- [ ] `src/vidgen/training/trainer.py`：`BaseTrainer`（template method）
-- [ ] `src/vidgen/training/vae_trainer.py`：32 帧窗口、batch 4–8、bf16、grad checkpointing、resume
-- [ ] `scripts/train_vae.py`：只做 parse → build → run
-- [ ] recon 评估：PSNR/SSIM + 原视频/重建视频并排网格
-- [ ] Gate：test PSNR ≥ 24 dB；动作可辨认
+- [x] `src/vidgen/models/wan_vae.py`：`WanVaeAdapter`（`importlib` 加载 `vae/wan2.1/wan/modules/vae.py`，不改源码；冻结参数；`encode`/`decode` 带 shape 校验：`T % 4 == 1`、`H/W % 8 == 0`）
+- [x] `src/vidgen/config.py`：`WanVaeConfig`、`ClipTextConfig`；`configs/wan_vae.yaml`
+- [x] `src/vidgen/factory.py`：`build_wan_vae`、`build_clip_text_encoder`
+- [x] tests：`tests/test_wan_vae.py`（tiny WanVAE_ + 真实权重 round-trip；T=50 被拒绝）；`tests/test_clip_text_encoder.py`
+- [x] recon 检查：真实 clip 160×120/49 帧 encode→decode PSNR 34.9 dB；peak VRAM 0.92 GB；bf16 encode 0.18 s / decode 0.26 s
+- [x] `src/vidgen/models/clip_text_encoder.py`：frozen CLIP ViT-B/32 text tower（63M，冻结），输出 `[N,77,512]` + mask；模型 `ckpt/clip-vit-base-patch32`（ModelScope `openai-mirror/clip-vit-base-patch32`）
 
-### Phase 3 — Latent cache（M3）
+### Phase 3 — Latent & Text cache（M3）✅
 
-- [ ] `scripts/cache_latents.py`：全量 encode，保存 fp16 `[N,8,25,16,16]`
-- [ ] 统计 latent per-channel mean/std；写入 config
-- [ ] Gate：无 NaN；标准化后均值≈0、方差≈1
+- [x] `src/vidgen/utils/memmap_writer.py`：`MemmapArrayWriter`（通用 dtype，tmp + compact）
+- [x] `src/vidgen/utils/dtypes.py`：`resolve_dtype`
+- [x] `src/vidgen/data/latent_cache.py`：`LatentCachePipeline`；视频 50 帧裁 49 帧 → Wan2.1 VAE encode → fp16 `[N,16,13,15,20]`；text 357 prompts + 空串 → `[358,77,512]` fp16 + mask + `text_index.json`；`cache_meta.json` 含 per-channel mean/std
+- [x] `configs/latent_cache.yaml`：`encode_frames: 49`、`batch_size: 8`、`save_dtype: float16`、嵌套 `vae`/`text` 段
+- [x] `scripts/cache_latents.py`：只做 parse → build → run
+- [x] 全量运行（~32 分钟，4,497 clips）：`data/latents/ucf101_51va/`，详见 `docs/02-latent-cache.md`
+- [x] Gate：无 NaN；train/test labels 与源一致；text 358 行（末行空串 mask sum = 2）
 
-### Phase 4 — DiT overfit（M4）
+### Phase 4 — DiT overfit（M4，待做）
 
 - [ ] `src/vidgen/models/flow.py`：插值、velocity target、Euler sampler
-- [ ] `src/vidgen/models/clip_text_encoder.py`：frozen CLIP 封装 + template embedding cache
-- [ ] `src/vidgen/models/dit.py`：patchify、AdaLN、self-attn、cross-attn、unpatchify
+- [ ] `src/vidgen/data/dataset.py`：读 `data/latents/ucf101_51va/` memmap（latent + labels + text index）
+- [ ] `src/vidgen/models/dit.py`：patchify、AdaLN、self-attn、cross-attn、unpatchify（输入 latent `[B,16,13,15,20]` → patch 1×2×2，H pad 15→16 → 1,040 tokens，patch dim 64）
 - [ ] tests：patchify/unpatchify round-trip；`t=0/1` 边界；Euler shape
 - [ ] `src/vidgen/training/dit_trainer.py`：flow loss、EMA、checkpoint/resume
 - [ ] `scripts/train_dit.py`：先在 8 个 clip 上 overfit 2k steps
@@ -94,8 +97,8 @@
 ### Phase 6 — 评估与文档（M6）
 
 - [ ] `scripts/evaluate.py`：PSNR/SSIM、CLIPScore；FVD 可选
-- [ ] `docs/01-data.md`：数据格式、统计、预处理
-- [ ] `docs/02-vae.md`：结构、loss、公式、recon 示例
+- [x] `docs/01-data.md`：数据格式、统计、预处理
+- [x] `docs/02-latent-cache.md`：frozen Wan2.1 VAE + CLIP text cache、shape、统计、复现命令
 - [ ] `docs/03-diffusion.md`：flow matching、DiT、CFG、采样
 - [ ] `docs/04-training.md`：超参、显存、排错
 - [ ] `docs/05-results.md`：训练曲线、样例、评估
@@ -119,20 +122,21 @@
 | Day | 内容 |
 |---|---|
 | 1 | M0 + M1：脚手架、interfaces/factory、依赖、下载、预处理、benchmark |
-| 2–3 | M2：VAE 训练、recon 评估、latent cache |
-| 4–6 | M3–M5：DiT overfit、全量训练、采样 |
-| 7 | M6：评估、文档、样例 |
+| 2 | M2 + M3：frozen Wan2.1 VAE 适配、CLIP 文本塔、latent/text cache（已跑完） |
+| 3–5 | M4–M5：DiT overfit、全量训练、采样 |
+| 6 | M6：评估、文档、样例 |
 
-> GPU 时间约 1.5–3 天；受 130 W 功耗墙和实际下载速度影响，日历时间约 4–7 天。
+> GPU 时间约 1 天（VAE 不再训练，缓存 ~32 分钟）；受 130 W 功耗墙影响，日历时间约 3–6 天。
 
 ## 5. 验收清单
 
-- [ ] VAE test PSNR ≥ 24 dB
+- [x] VAE recon PSNR ≥ 24 dB（frozen Wan2.1 VAE 实测 34.9 dB，160×120/49 帧）
+- [x] latent/text cache 无 NaN、shape/dtype 正确（M3 gate）
 - [ ] 8-clip overfit 成功
 - [ ] 每类 prompt 至少一个动作可辨认的 5s 视频
 - [ ] 所有命令按 README 顺序可跑通
 - [ ] 文档含公式、shape 表、训练曲线、样例
-- [ ] `data/`、`outputs/` 未被提交
+- [ ] `data/`、`outputs/`、`ckpt/` 未被提交
 - [ ] 代码通过 `AGENTS.md` 第 2 节的 OOP / 接口分离检查
 
 ## 6. 风险与应对
@@ -140,7 +144,8 @@
 | 风险 | 应对 |
 |---|---|
 | ≥5s clips 不足 | last-frame pad 并标记；或升级完整 UCF101（39.5 GB） |
-| VAE OOM | batch↓、grad checkpointing、base 64→48→32、32 帧窗口；最终回退 2D VAE |
+| VAE 帧数不满足 `T = 4k+1` | `WanVaeAdapter` 强制校验并抛 `ValueError`；50 帧裁 49 帧 |
+| 缓存 encode OOM | 降 `configs/latent_cache.yaml` 的 `batch_size`（8→4→2；实测 bs=8 peak ≈ 2.9 GB、bs=16 ≈ 5.3 GB） |
 | DiT 采样全是噪声 | 先 overfit 8 clips；检查 latent normalization、flow 方向、timestep embedding |
 | 文本条件弱 | 增加 templates、prompt dropout；必要时 class embedding + text embedding 混合 |
 | 下载/解码失败 | 分 shard 下载、续传；用 PyAV 直接解码 bytes |

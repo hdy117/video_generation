@@ -1,6 +1,7 @@
 # Raw datasets and preprocessed arrays: large and not redistributable.
 data/
 outputs/
+ckpt/
 
 # Model / array artifacts
 *.npy
