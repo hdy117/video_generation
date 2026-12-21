@@ -61,6 +61,7 @@
 - 一个函数只做一件事；函数超过 ~60 行就拆。
 - 重复逻辑放 `utils/` 或基类，不复制粘贴。
 - 配置进 YAML + dataclass；CLI 参数保持最少，复杂配置只走 YAML。
+- **Config schema 以 `proto/vidgen_config.proto` 为准**：所有 YAML 先经 protobuf（`json_format.ParseDict(..., ignore_unknown_fields=False)`）校验字段名/类型/枚举，再转 frozen dataclass（`src/vidgen/config_types.py`）。改字段先改 `.proto`，再跑 `python scripts/gen_proto.py` 重新生成 `src/vidgen/proto/vidgen_config_pb2.{py,pyi}`。
 - 注释解释 **why**，不解释 what；每个 tensor 必须标 shape。
 - 不引入不必要的依赖；优先标准库 + torch + 已安装包。
 
@@ -218,16 +219,20 @@ video_generation/
 │   ├── 03-diffusion.md
 │   ├── 04-training.md
 │   └── 05-results.md
+├── proto/
+│   └── vidgen_config.proto     # config schema（data / latent cache / model / training）
 ├── configs/
 │   ├── data_ucf101_51va.yaml
 │   ├── wan_vae.yaml
 │   ├── latent_cache.yaml
-│   └── dit_flow_128x50.yaml
+│   ├── model_dit.yaml          # DiT model config
+│   └── train_dit.yaml          # DiT training config
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
 │   ├── bench.py
 │   ├── cache_latents.py
+│   ├── gen_proto.py            # regenerate protobuf .py/.pyi
 │   ├── train_dit.py
 │   ├── sample.py
 │   └── evaluate.py
@@ -248,15 +253,18 @@ video_generation/
 │   │   ├── latent_cache.py
 │   │   ├── preprocess.py
 │   │   └── captions.py
+│   ├── proto/                  # generated protobuf (do not edit)
+│   │   ├── vidgen_config_pb2.py
+│   │   └── vidgen_config_pb2.pyi
 │   ├── training/
 │   │   ├── trainer.py          # BaseTrainer (template method)
-│   │   ├── vae_trainer.py
 │   │   ├── dit_trainer.py
 │   │   └── ema.py
 │   ├── sampling/
 │   │   ├── euler.py
 │   │   └── cfg.py
-│   ├── config.py               # dataclass configs
+│   ├── config.py               # YAML -> proto validate -> dataclass
+│   ├── config_types.py         # frozen dataclass configs
 │   ├── factory.py              # build_* from config
 │   └── utils/
 │       ├── video_io.py
@@ -285,11 +293,14 @@ python scripts/cache_latents.py --config configs/latent_cache.yaml
 
 # 训练
 python scripts/bench.py --config configs/wan_vae.yaml
-python scripts/train_dit.py --config configs/dit_flow_128x50.yaml
+python scripts/train_dit.py --config configs/train_dit.yaml
 
 # 采样 / 评估
-python scripts/sample.py --config configs/dit_flow_128x50.yaml --prompt "a person playing the cello" --seed 0
-python scripts/evaluate.py --config configs/dit_flow_128x50.yaml
+python scripts/sample.py --config configs/train_dit.yaml --prompt "a person playing the cello" --seed 0
+python scripts/evaluate.py --config configs/train_dit.yaml
+
+# Config schema
+python scripts/gen_proto.py   # 改 proto/ 后重新生成 pb2 .py/.pyi
 
 # 测试
 pytest tests/ -q

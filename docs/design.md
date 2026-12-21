@@ -534,16 +534,20 @@ video_generation/
 │   ├── 03-diffusion.md             # flow matching、DiT、CFG、采样
 │   ├── 04-training.md              # 超参、显存、日志、故障排查
 │   └── 05-results.md               # 训练曲线、样例、评估
+├── proto/
+│   └── vidgen_config.proto         # config schema（data / latent cache / model / training）
 ├── configs/
 │   ├── data_ucf101_51va.yaml
 │   ├── wan_vae.yaml
 │   ├── latent_cache.yaml
-│   └── dit_flow_128x50.yaml
+│   ├── model_dit.yaml              # DiT model config
+│   └── train_dit.yaml              # DiT training config
 ├── scripts/                        # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
 │   ├── export_clips.py
 │   ├── cache_latents.py
+│   ├── gen_proto.py                # regenerate protobuf .py/.pyi
 │   ├── bench.py
 │   ├── train_dit.py
 │   ├── sample.py
@@ -572,7 +576,11 @@ video_generation/
 │   ├── sampling/
 │   │   ├── euler.py                # Euler ODE
 │   │   └── cfg.py                  # classifier-free guidance
-│   ├── config.py                   # dataclass configs
+│   ├── proto/                      # generated protobuf (do not edit)
+│   │   ├── vidgen_config_pb2.py
+│   │   └── vidgen_config_pb2.pyi
+│   ├── config.py                   # YAML -> proto validate -> dataclass
+│   ├── config_types.py             # frozen dataclass configs
 │   ├── factory.py                  # build_* from config
 │   └── utils/
 │       ├── video_io.py             # 读写 MP4 / 网格
@@ -664,10 +672,10 @@ pytest tests/ -q
 python scripts/download_dataset.py --config configs/data_ucf101_51va.yaml
 python scripts/preprocess.py --config configs/data_ucf101_51va.yaml
 python scripts/cache_latents.py --config configs/latent_cache.yaml
-python scripts/bench.py --config configs/dit_flow_128x50.yaml
-python scripts/train_dit.py --config configs/dit_flow_128x50.yaml
-python scripts/sample.py --config configs/dit_flow_128x50.yaml --prompt "a person playing the cello" --seed 0
-python scripts/evaluate.py --config configs/dit_flow_128x50.yaml
+python scripts/bench.py --config configs/model_dit.yaml
+python scripts/train_dit.py --config configs/train_dit.yaml
+python scripts/sample.py --config configs/train_dit.yaml --prompt "a person playing the cello" --seed 0
+python scripts/evaluate.py --config configs/train_dit.yaml
 ```
 
 **预期输出：**

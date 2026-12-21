@@ -1,0 +1,15 @@
+in_channels: 16
+patch_size_t: 1
+patch_size_h: 2
+patch_size_w: 2
+dim: 384
+num_layers: 12
+num_heads: 6
+mlp_ratio: 4.0
+dropout: 0.0
+latent_frames: 13
+latent_height: 15
+latent_width: 20
+pad_to_patch_multiple: true
+text_dim: 512
+text_max_length: 77

@@ -1,0 +1,141 @@
+// Schema for all vidgen YAML configs (data, latent cache, model, training).
+// Regenerate with: PYTHONPATH=src python scripts/gen_proto.py
+syntax = "proto3";
+
+package vidgen.config.v1;
+
+// ---------------------------------------------------------------------------
+// Shared
+// ---------------------------------------------------------------------------
+
+enum DType {
+  DTYPE_UNSPECIFIED = 0;
+  float32 = 1;
+  float16 = 2;
+  bfloat16 = 3;
+}
+
+enum Precision {
+  PRECISION_UNSPECIFIED = 0;
+  bf16 = 1;
+  fp16 = 2;
+  fp32 = 3;
+}
+
+enum LRSchedule {
+  LR_SCHEDULE_UNSPECIFIED = 0;
+  cosine = 1;
+  constant = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Data preprocessing
+// ---------------------------------------------------------------------------
+
+message DatasetConfig {
+  optional string repo_id = 1;
+  optional string raw_dir = 2;
+  repeated string allow_patterns = 3;
+}
+
+message PreprocessConfig {
+  optional string output_dir = 1;
+  optional double target_fps = 2;
+  optional int32 num_frames = 3;
+  optional int32 frame_width = 4;
+  optional int32 frame_height = 5;
+  optional double prefer_min_duration_s = 6;
+  optional int32 seed = 7;
+  optional int32 batch_size = 8;
+  optional int32 preview_clips = 9;
+  optional bool save_clip_files = 10;
+}
+
+message DataConfig {
+  optional DatasetConfig dataset = 1;
+  optional PreprocessConfig preprocess = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Frozen encoders + latent cache
+// ---------------------------------------------------------------------------
+
+message WanVaeConfig {
+  optional string vae_checkpoint = 1;
+  optional string vae_module_path = 2;
+  optional int32 z_dim = 3;
+  optional string device = 4;
+  optional DType dtype = 5;
+}
+
+message ClipTextConfig {
+  optional string model_dir = 1;
+  optional int32 max_length = 2;
+  optional string device = 3;
+  optional DType dtype = 4;
+}
+
+message LatentCacheConfig {
+  optional string source_dir = 1;
+  optional string output_dir = 2;
+  repeated string splits = 3;
+  optional int32 encode_frames = 4;
+  optional int32 batch_size = 5;
+  optional DType save_dtype = 6;
+  optional WanVaeConfig vae = 7;
+  optional ClipTextConfig text = 8;
+}
+
+// ---------------------------------------------------------------------------
+// Model (DiT) configuration
+// ---------------------------------------------------------------------------
+
+// Input latent contract: [B, in_channels, frames, height, width].
+message ModelConfig {
+  optional int32 in_channels = 1;      // 16 (Wan2.1 VAE z_dim)
+  optional int32 patch_size_t = 2;     // 1
+  optional int32 patch_size_h = 3;     // 2
+  optional int32 patch_size_w = 4;     // 2
+  optional int32 dim = 5;              // 384
+  optional int32 num_layers = 6;       // 12
+  optional int32 num_heads = 7;        // 6
+  optional double mlp_ratio = 8;        // 4.0
+  optional double dropout = 9;          // 0.0
+  // Latent shape the DiT is built for (frames=13, height=15, width=20).
+  optional int32 latent_frames = 10;
+  optional int32 latent_height = 11;
+  optional int32 latent_width = 12;
+  // Pad spatial height to a multiple of patch_size_h (15 -> 16).
+  optional bool pad_to_patch_multiple = 13;
+  // Text conditioning (frozen CLIP text tower output).
+  optional int32 text_dim = 14;        // 512
+  optional int32 text_max_length = 15; // 77
+}
+
+// ---------------------------------------------------------------------------
+// Training configuration
+// ---------------------------------------------------------------------------
+
+message TrainingConfig {
+  optional string run_name = 1;
+  optional string output_dir = 2;
+  optional string data_dir = 3;          // latent/text cache directory
+  optional string model_config = 4;      // path to ModelConfig YAML
+  optional int32 seed = 5;
+  optional int32 batch_size = 6;
+  optional int32 steps = 7;
+  optional double learning_rate = 8;
+  optional double beta1 = 9;
+  optional double beta2 = 10;
+  optional double weight_decay = 11;
+  optional int32 warmup_steps = 12;
+  optional LRSchedule lr_schedule = 13;
+  optional double grad_clip = 14;
+  optional Precision precision = 15;
+  optional double ema_decay = 16;
+  optional int32 checkpoint_every = 17;
+  optional int32 sample_every = 18;
+  optional double prompt_dropout = 19;    // 0.1 -> CFG unconditional row
+  optional string device = 20;
+  optional string resume_from = 21;      // checkpoint path, optional
+}

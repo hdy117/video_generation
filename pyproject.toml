@@ -12,6 +12,7 @@ dependencies = [
     "modelscope",
     "matplotlib",
     "Pillow",
+    "protobuf",
 ]
 
 [build-system]
