@@ -9,7 +9,6 @@ from vg.models.transformer_fast import (
 from vg.models.wan_vae import WanVaeAdapter
 
 __all__ = [
-    "AttentionBase",
     "ClipTextEncoder",
     "CrossAttentionFast",
     "EncodedText",

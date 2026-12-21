@@ -17,6 +17,12 @@ class AttentionBase(nn.Module):
     ):
         super().__init__()
 
+        # pre check ffn factor
+        if ffn_factor <= 0:
+            raise ValueError(
+                f"ffn_factor must be greater than 0. ffn_factor={ffn_factor}"
+            )
+
         self.d_model: int = d_model
         self.n_head: int = n_head
         self.n_kv_head: int = n_kv_head
@@ -118,6 +124,23 @@ class AttentionBase(nn.Module):
     def v_proj_func(self, x: torch.Tensor) -> torch.Tensor:
         return self.v_proj(x)
 
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("forward method must be implemented in subclass")
+
+    def get_cache_tensor(
+        self, x: torch.Tensor, cache: list[torch.Tensor]
+    ) -> torch.Tensor:
+        if len(cache) == 0:
+            return x
+        else:
+            return torch.cat(cache, dim=-2)
+
+    def push_into_cache(self, x: torch.Tensor, cache: list[torch.Tensor]) -> None:
+        if len(cache) >= self.max_kv_cache:
+            cache.pop(0)
+        cache.append(x)
+        return None
+
 
 class SelfAttentionFast(AttentionBase):
     def __init__(
@@ -140,18 +163,14 @@ class SelfAttentionFast(AttentionBase):
             ffn_factor=ffn_factor,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Self-attention + FFN block。
-
-        x: [..., n_tokens, d_model] -> [..., n_tokens, d_model]
-        """
+    def qkv_proj_(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Query, key, value projection."""
         # dims
         x_shape: torch.Size = x.shape
         lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
         n_tokens: int = x_shape[-2]
-
-        # pre check
-        self.pre_check_input_(x)
 
         # x norm
         x_norm: torch.Tensor = self.x_norm(x)
@@ -170,13 +189,21 @@ class SelfAttentionFast(AttentionBase):
             -3, -2
         )
 
+        return q, k, v
+
+    def self_attn_(self, x, q, k, v, is_causal, dropout_prob):
+        # dims
+        x_shape: torch.Size = x.shape
+        lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
+        n_tokens: int = x_shape[-2]
+
         # scaled dot production -> [..., n_head, n_tokens, d_h_model]
         attn_output: torch.Tensor = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            dropout_p=self.dropout_prob if self.training else 0.0,
-            is_causal=self.is_causal,
+            dropout_p=dropout_prob,
+            is_causal=is_causal,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
         )
@@ -193,6 +220,54 @@ class SelfAttentionFast(AttentionBase):
 
         # ffn
         out: torch.Tensor = attn_output + self.ffn(attn_output_norm)
+
+        return out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Self-attention + FFN block。
+
+        x: [..., n_tokens, d_model] -> [..., n_tokens, d_model]
+        """
+        # pre check
+        self.pre_check_input_(x)
+
+        # qkv
+        q, k, v = self.qkv_proj_(x)
+
+        # attention and ffn output
+        out = self.self_attn_(
+            x,
+            q,
+            k,
+            v,
+            is_causal=self.is_causal,
+            dropout_prob=self.dropout_prob if self.training else 0.0,
+        )
+
+        return out
+
+    @torch.no_grad()
+    def inference(self, x: torch.Tensor) -> torch.Tensor:
+        """Self-attention + FFN block。
+
+        x: [..., n_tokens, d_model] -> [..., n_tokens, d_model]
+        """
+        # pre check
+        self.pre_check_input_(x)
+
+        q, k, v = self.qkv_proj_(x)
+
+        # add kv cache here, to do @dongyuan.hu
+
+        # attention and ffn output
+        out = self.self_attn_(
+            x,
+            q,
+            k,
+            v,
+            is_causal=False,
+            dropout_prob=0.0,
+        )
 
         return out
 
@@ -322,7 +397,6 @@ class CrossAttentionFast(AttentionBase):
         batch: int = x.shape[0]
         if mask.shape[0] not in (1, batch):
             raise ValueError(
-                f"attn_mask batch ({mask.shape[0]}) must be 1 or "
-                f"x batch ({batch})"
+                f"attn_mask batch ({mask.shape[0]}) must be 1 or " f"x batch ({batch})"
             )
         return mask
