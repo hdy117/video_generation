@@ -1,0 +1,38 @@
+# Raw datasets and preprocessed arrays: large and not redistributable.
+data/
+outputs/
+
+# Model / array artifacts
+*.npy
+*.npz
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+
+# Video and image artifacts
+*.mp4
+*.avi
+*.gif
+previews/
+
+# Logs and runs
+*.log
+runs/
+wandb/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,17 @@
+dataset:
+  repo_id: MTEB/UCF101-51VA
+  raw_dir: data/raw/ucf101_51va
+  allow_patterns:
+    - data/*.parquet
+
+preprocess:
+  output_dir: data/processed/ucf101_51va
+  target_fps: 10
+  num_frames: 50
+  frame_width: 160
+  frame_height: 120
+  prefer_min_duration_s: 5.0
+  seed: 0
+  batch_size: 64
+  preview_clips: 8
+  save_clip_files: true
