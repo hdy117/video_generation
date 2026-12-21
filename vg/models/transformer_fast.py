@@ -1,10 +1,7 @@
-from sympy import ff
-import torch, math
+import torch
+import math
 import torch.nn as nn
 import torch.nn.functional as F
-from vg.utils import get_logger
-
-logger = get_logger()
 
 
 class AttentionBase(nn.Module):
@@ -13,7 +10,7 @@ class AttentionBase(nn.Module):
         d_model: int = 512,
         n_head: int = 8,
         n_kv_head: int = 8,
-        is_casual: bool = False,
+        is_causal: bool = False,
         max_kv_cache: int = 0,
         drop_out: float = 0.1,
         ffn_factor: int = 4,
@@ -23,39 +20,51 @@ class AttentionBase(nn.Module):
         self.d_model: int = d_model
         self.n_head: int = n_head
         self.n_kv_head: int = n_kv_head
-        self.is_casual: bool = is_casual
+        self.is_causal: bool = is_causal
         self.max_kv_cache: int = max_kv_cache
-        self.dropout_prob: float = drop_out if self.training else 0.0
+        self.dropout_prob: float = drop_out
         self.ffn_dim: int = ffn_factor * self.d_model
 
         # check d_model
         if self.d_model <= 0:
-            logger.error(f"d_model must be greater than 0. d_model={self.d_model}")
             raise ValueError(f"d_model must be greater than 0. d_model={self.d_model}")
 
         # check max_kv_cache
         if self.max_kv_cache < 0:
-            logger.error(
-                f"max_kv_cache must be greater than 0. max_kv_cache={self.max_kv_cache}"
-            )
             raise ValueError(
                 f"max_kv_cache must be greater than 0. max_kv_cache={self.max_kv_cache}"
             )
+
+        # check drop_out：显式校验 [0, 1)，错误信息带参数名（否则由 nn.Dropout 抛出且无字段名）
+        # 不允许 1.0：会把注意力/FFN 输出全部置零，没有意义
+        if not (0.0 <= self.dropout_prob < 1.0):
+            raise ValueError(
+                f"drop_out must be in [0, 1). drop_out={self.dropout_prob}"
+            )
+
+        # check n_head
+        if self.n_head <= 0:
+            raise ValueError(f"n_head must be greater than 0. n_head={self.n_head}")
 
         # check n_kv_head
         if self.n_kv_head <= 0:
             self.n_kv_head = self.n_head
 
+        # check n_kv head
+        if self.n_head % self.n_kv_head != 0:
+            raise ValueError(
+                f"n_head must be divisible by n_kv_head. n_head={self.n_head}, n_kv_head={self.n_kv_head}"
+            )
+
         # check n_head
         if self.d_model % self.n_head != 0:
-            logger.error(
-                f"d_model must be divisible by n_head. d_model={self.d_model}, n_head={self.n_head}"
-            )
             raise ValueError(
                 f"d_model must be divisible by n_head. d_model={self.d_model}, n_head={self.n_head}"
             )
 
-        self.d_h_model = self.d_model // self.n_head
+        # 每个注意力头的维度
+        self.d_h_model: int = self.d_model // self.n_head
+        # SDPA 的 scale 是乘数，标准值是 1 / sqrt(head_dim)
         self.scale_value: float = math.sqrt(1.0 / self.d_h_model)
 
         # q,k,v projection
@@ -85,12 +94,10 @@ class AttentionBase(nn.Module):
             self.dropout_fn,
         )
 
-    def pre_check_input_(self, x: torch.Tensor):
+    def pre_check_input_(self, x: torch.Tensor) -> None:
+        """校验输入：至少 3 维，且最后一维等于 d_model。"""
         # rank check
         if x.ndim < 3:
-            logger.error(
-                f"input tensor must be at least 3-dimensional. input tensor shape={x.shape}"
-            )
             raise ValueError(
                 f"input tensor must be at least 3-dimensional. input tensor shape={x.shape}"
             )
@@ -98,9 +105,6 @@ class AttentionBase(nn.Module):
         # pre check
         d_model: int = x.shape[-1]
         if d_model != self.d_model:
-            logger.error(
-                f"ending dimension must be equal to d_model. d_model={self.d_model}, ending dimension={d_model}"
-            )
             raise ValueError(
                 f"ending dimension must be equal to d_model. d_model={self.d_model}, ending dimension={d_model}"
             )
@@ -121,7 +125,7 @@ class SelfAttentionFast(AttentionBase):
         d_model: int = 512,
         n_head: int = 8,
         n_kv_head: int = 8,
-        is_casual: bool = False,
+        is_causal: bool = False,
         max_kv_cache: int = 0,
         drop_out: float = 0.1,
         ffn_factor: int = 4,
@@ -130,16 +134,20 @@ class SelfAttentionFast(AttentionBase):
             d_model=d_model,
             n_head=n_head,
             n_kv_head=n_kv_head,
-            is_casual=is_casual,
+            is_causal=is_causal,
             max_kv_cache=max_kv_cache,
             drop_out=drop_out,
             ffn_factor=ffn_factor,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Self-attention + FFN block。
+
+        x: [..., n_tokens, d_model] -> [..., n_tokens, d_model]
+        """
         # dims
         x_shape: torch.Size = x.shape
-        lead_dims = x_shape[:-2]
+        lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
         n_tokens: int = x_shape[-2]
 
         # pre check
@@ -148,29 +156,35 @@ class SelfAttentionFast(AttentionBase):
         # x norm
         x_norm: torch.Tensor = self.x_norm(x)
 
-        # q, k, v projection
+        # q, k, v projection -> [..., n_tokens, d_model] / [..., n_tokens, n_kv_head * d_h_model]
         q: torch.Tensor = self.q_proj_func(x_norm)
         k: torch.Tensor = self.k_proj_func(x_norm)
         v: torch.Tensor = self.v_proj_func(x_norm)
 
-        # [..., n_head/n_kv_head, n_tokens, d_h_model]
-        q = q.view(*lead_dims, n_tokens, self.n_head, self.d_h_model).transpose(-2, -1)
+        # [..., n_head, n_tokens, d_h_model] / [..., n_kv_head, n_tokens, d_h_model]
+        q = q.view(*lead_dims, n_tokens, self.n_head, self.d_h_model).transpose(-3, -2)
         k = k.view(*lead_dims, n_tokens, self.n_kv_head, self.d_h_model).transpose(
-            -2, -1
+            -3, -2
         )
         v = v.view(*lead_dims, n_tokens, self.n_kv_head, self.d_h_model).transpose(
-            -2, -1
+            -3, -2
         )
 
-        # scaled dot production
+        # scaled dot production -> [..., n_head, n_tokens, d_h_model]
         attn_output: torch.Tensor = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            dropout_p=self.dropout_prob,
-            is_causal=self.is_casual,
+            dropout_p=self.dropout_prob if self.training else 0.0,
+            is_causal=self.is_causal,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
+        )
+        # 合并 head 维度 -> [..., n_tokens, d_model]
+        attn_output = attn_output.transpose(-3, -2).reshape(
+            *lead_dims,
+            n_tokens,
+            self.d_model,
         )
         attn_output = x + self.atten_out_proj(attn_output)
 
@@ -189,7 +203,6 @@ class CrossAttentionFast(AttentionBase):
         d_model: int = 512,
         n_head: int = 8,
         n_kv_head: int = 8,
-        is_casual: bool = False,
         max_kv_cache: int = 0,
         drop_out: float = 0.1,
         ffn_factor: int = 4,
@@ -198,26 +211,42 @@ class CrossAttentionFast(AttentionBase):
             d_model=d_model,
             n_head=n_head,
             n_kv_head=n_kv_head,
-            is_casual=is_casual,
+            is_causal=False,
             max_kv_cache=max_kv_cache,
             drop_out=drop_out,
             ffn_factor=ffn_factor,
         )
         self.kv_norm = nn.LayerNorm(d_model)
 
-    def forward(self, x: torch.Tensor, x_kv: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        x_kv: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Cross-attention + FFN block。
+
+        x:    [..., n_tokens, d_model]    (query)
+        x_kv: [..., n_tokens_kv, d_model] (key/value)
+        attn_mask: 可选，[B, n_tokens_kv] 或 [B, 1, 1, n_tokens_kv] 的 bool mask
+                   （True = 参与注意力，False = 屏蔽），或同形状的 additive float mask。
+                   用于屏蔽文本 embedding 的 padding token；None 表示不屏蔽。
+        -> [..., n_tokens, d_model]
+        """
         # dims
         x_shape: torch.Size = x.shape
-        lead_dims = x_shape[:-2]
+        lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
         n_tokens: int = x_shape[-2]
 
         x_kv_shape: torch.Size = x_kv.shape
-        lead_dims_kv = x_kv_shape[:-2]
+        lead_dims_kv: tuple[int, ...] = tuple(x_kv_shape[:-2])
         n_tokens_kv: int = x_kv_shape[-2]
 
         # pre check
         self.pre_check_input_(x)
         self.pre_check_input_(x_kv)
+        if attn_mask is not None:
+            attn_mask = self._prepare_attn_mask(attn_mask, x, n_tokens_kv)
 
         # x norm
         x_norm: torch.Tensor = self.x_norm(x)
@@ -228,24 +257,32 @@ class CrossAttentionFast(AttentionBase):
         k: torch.Tensor = self.k_proj_func(x_kv_norm)
         v: torch.Tensor = self.v_proj_func(x_kv_norm)
 
-        # [..., n_head/n_kv_head, n_tokens, d_h_model]
-        q = q.view(*lead_dims, n_tokens, self.n_head, self.d_h_model).transpose(-2, -1)
+        # q: [..., n_head, n_tokens, d_h_model]
+        # k/v: [..., n_kv_head, n_tokens_kv, d_h_model]（k/v 的 token 维来自 x_kv）
+        q = q.view(*lead_dims, n_tokens, self.n_head, self.d_h_model).transpose(-3, -2)
         k = k.view(
             *lead_dims_kv, n_tokens_kv, self.n_kv_head, self.d_h_model
-        ).transpose(-2, -1)
+        ).transpose(-3, -2)
         v = v.view(
             *lead_dims_kv, n_tokens_kv, self.n_kv_head, self.d_h_model
-        ).transpose(-2, -1)
+        ).transpose(-3, -2)
 
-        # scaled dot production
+        # scaled dot production -> [..., n_head, n_tokens, d_h_model]
         attn_output: torch.Tensor = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            dropout_p=self.dropout_prob,
-            is_causal=self.is_casual,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout_prob if self.training else 0.0,
+            is_causal=self.is_causal,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
+        )
+        # 合并 head 维度 -> [..., n_tokens, d_model]
+        attn_output = attn_output.transpose(-3, -2).reshape(
+            *lead_dims,
+            n_tokens,
+            self.d_model,
         )
         attn_output = x + self.atten_out_proj(attn_output)
 
@@ -256,3 +293,36 @@ class CrossAttentionFast(AttentionBase):
         out: torch.Tensor = attn_output + self.ffn(attn_output_norm)
 
         return out
+
+    @staticmethod
+    def _prepare_attn_mask(
+        attn_mask: torch.Tensor,
+        x: torch.Tensor,
+        n_tokens_kv: int,
+    ) -> torch.Tensor:
+        """校验并规范化 attn_mask，使其可传给 SDPA。
+
+        支持输入形状: [B, n_tokens_kv] / [B, 1, n_tokens_kv] / [B, 1, 1, n_tokens_kv]；
+        输出统一为 [B, 1, 1, n_tokens_kv]（bool: True=保留；float: additive）。
+        """
+        if attn_mask.shape[-1] != n_tokens_kv:
+            raise ValueError(
+                f"attn_mask last dim ({attn_mask.shape[-1]}) must equal "
+                f"n_tokens_kv ({n_tokens_kv})"
+            )
+        mask: torch.Tensor = attn_mask
+        if mask.ndim == 2:
+            mask = mask[:, None, None, :]
+        elif mask.ndim == 3:
+            mask = mask[:, None, :, :]
+        elif mask.ndim != 4:
+            raise ValueError(
+                f"attn_mask must be 2D/3D/4D, got shape {tuple(mask.shape)}"
+            )
+        batch: int = x.shape[0]
+        if mask.shape[0] not in (1, batch):
+            raise ValueError(
+                f"attn_mask batch ({mask.shape[0]}) must be 1 or "
+                f"x batch ({batch})"
+            )
+        return mask
