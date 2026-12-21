@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 import torch
-import yaml
+import json
 
-from vidgen.config import WanVaeConfig, load_wan_vae_config
-from vidgen.factory import build_wan_vae
-from vidgen.models.wan_vae import (
+from videogen.config import WanVaeConfig, load_wan_vae_config
+from videogen.factory import build_wan_vae
+from videogen.models.wan_vae import (
     WanVaeAdapter,
     load_wan_vae_module,
     resolve_dtype,
@@ -42,9 +42,9 @@ def tiny_adapter() -> WanVaeAdapter:
 
 
 def test_load_wan_vae_config_builds_dataclass(tmp_path: Path) -> None:
-    config_path = tmp_path / "wan_vae.yaml"
+    config_path = tmp_path / "wan_vae.json"
     config_path.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "vae_checkpoint": "ckpt/Wan2.1_VAE.pth",
                 "vae_module_path": "wan/modules/vae.py",
@@ -66,9 +66,9 @@ def test_load_wan_vae_config_builds_dataclass(tmp_path: Path) -> None:
 
 
 def test_load_wan_vae_config_applies_defaults(tmp_path: Path) -> None:
-    config_path = tmp_path / "wan_vae.yaml"
+    config_path = tmp_path / "wan_vae.json"
     config_path.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "vae_checkpoint": "ckpt/Wan2.1_VAE.pth",
                 "vae_module_path": "wan/modules/vae.py",
@@ -84,9 +84,9 @@ def test_load_wan_vae_config_applies_defaults(tmp_path: Path) -> None:
 
 
 def test_load_wan_vae_config_rejects_missing_checkpoint(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
+    config_path = tmp_path / "bad.json"
     config_path.write_text(
-        yaml.safe_dump({"vae_module_path": "wan/modules/vae.py"})
+        json.dumps({"vae_module_path": "wan/modules/vae.py"})
     )
 
     with pytest.raises(ValueError, match="vae_checkpoint"):
@@ -94,9 +94,9 @@ def test_load_wan_vae_config_rejects_missing_checkpoint(tmp_path: Path) -> None:
 
 
 def test_load_wan_vae_config_rejects_unknown_dtype(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
+    config_path = tmp_path / "bad.json"
     config_path.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "vae_checkpoint": "ckpt/Wan2.1_VAE.pth",
                 "vae_module_path": "wan/modules/vae.py",
@@ -110,9 +110,9 @@ def test_load_wan_vae_config_rejects_unknown_dtype(tmp_path: Path) -> None:
 
 
 def test_load_wan_vae_config_rejects_non_positive_z_dim(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
+    config_path = tmp_path / "bad.json"
     config_path.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "vae_checkpoint": "ckpt/Wan2.1_VAE.pth",
                 "vae_module_path": "wan/modules/vae.py",

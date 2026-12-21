@@ -5,21 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml
+import json
 
-from vidgen.config import (
+from videogen.config import (
     load_data_config,
     load_latent_cache_config,
     load_model_config,
     load_training_config,
     load_wan_vae_config,
 )
-from vidgen.config_types import ModelConfig, TrainingConfig
-from vidgen.proto import vidgen_config_pb2 as pb
+from videogen.config_types import ModelConfig, TrainingConfig
+from videogen.proto import videogen_config_pb2 as pb
 
 
-def test_load_model_config_from_repo_yaml() -> None:
-    config = load_model_config(Path("configs/model_dit.yaml"))
+def test_load_model_config_from_repo_json() -> None:
+    config = load_model_config(Path("configs/model_dit.json"))
 
     assert isinstance(config, ModelConfig)
     assert config.in_channels == 16
@@ -33,8 +33,8 @@ def test_load_model_config_from_repo_yaml() -> None:
 
 
 def test_load_model_config_applies_defaults(tmp_path: Path) -> None:
-    path = tmp_path / "model.yaml"
-    path.write_text(yaml.safe_dump({"dim": 256, "num_heads": 4}))
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps({"dim": 256, "num_heads": 4}))
 
     config = load_model_config(path)
 
@@ -45,29 +45,29 @@ def test_load_model_config_applies_defaults(tmp_path: Path) -> None:
 
 
 def test_load_model_config_rejects_unknown_field(tmp_path: Path) -> None:
-    path = tmp_path / "bad.yaml"
-    path.write_text(yaml.safe_dump({"dim": 384, "bogus_field": 1}))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"dim": 384, "bogus_field": 1}))
 
     with pytest.raises(ValueError, match="bogus_field"):
         load_model_config(path)
 
 
 def test_load_model_config_rejects_dim_not_divisible_by_heads(tmp_path: Path) -> None:
-    path = tmp_path / "bad.yaml"
-    path.write_text(yaml.safe_dump({"dim": 385, "num_heads": 6}))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"dim": 385, "num_heads": 6}))
 
     with pytest.raises(ValueError, match="divisible"):
         load_model_config(path)
 
 
-def test_load_training_config_from_repo_yaml() -> None:
-    config = load_training_config(Path("configs/train_dit.yaml"))
+def test_load_training_config_from_repo_json() -> None:
+    config = load_training_config(Path("configs/train_dit.json"))
 
     assert isinstance(config, TrainingConfig)
     assert config.run_name == "dit_flow"
     assert config.output_dir == Path("outputs/dit_flow")
     assert config.data_dir == Path("data/latents/ucf101_51va")
-    assert config.model_config == Path("configs/model_dit.yaml")
+    assert config.model_config == Path("configs/model_dit.json")
     assert config.batch_size == 16
     assert config.learning_rate == pytest.approx(3e-4)
     assert config.lr_schedule == "cosine"
@@ -77,8 +77,8 @@ def test_load_training_config_from_repo_yaml() -> None:
 
 
 def test_load_training_config_applies_defaults(tmp_path: Path) -> None:
-    path = tmp_path / "train.yaml"
-    path.write_text(yaml.safe_dump({"run_name": "smoke"}))
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps({"run_name": "smoke"}))
 
     config = load_training_config(path)
 
@@ -90,8 +90,8 @@ def test_load_training_config_applies_defaults(tmp_path: Path) -> None:
 
 
 def test_load_training_config_parses_optional_resume_path(tmp_path: Path) -> None:
-    path = tmp_path / "train.yaml"
-    path.write_text(yaml.safe_dump({"resume_from": "outputs/dit_flow/step_1000.pt"}))
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps({"resume_from": "outputs/dit_flow/step_1000.pt"}))
 
     config = load_training_config(path)
 
@@ -99,16 +99,16 @@ def test_load_training_config_parses_optional_resume_path(tmp_path: Path) -> Non
 
 
 def test_load_training_config_rejects_bad_precision(tmp_path: Path) -> None:
-    path = tmp_path / "bad.yaml"
-    path.write_text(yaml.safe_dump({"precision": "int8"}))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"precision": "int8"}))
 
     with pytest.raises(ValueError, match="precision"):
         load_training_config(path)
 
 
 def test_load_training_config_rejects_bad_schedule(tmp_path: Path) -> None:
-    path = tmp_path / "bad.yaml"
-    path.write_text(yaml.safe_dump({"lr_schedule": "exp"}))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"lr_schedule": "exp"}))
 
     with pytest.raises(ValueError, match="lr_schedule"):
         load_training_config(path)
@@ -117,23 +117,23 @@ def test_load_training_config_rejects_bad_schedule(tmp_path: Path) -> None:
 def test_load_training_config_rejects_prompt_dropout_out_of_range(
     tmp_path: Path,
 ) -> None:
-    path = tmp_path / "bad.yaml"
-    path.write_text(yaml.safe_dump({"prompt_dropout": 1.5}))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"prompt_dropout": 1.5}))
 
     with pytest.raises(ValueError, match="prompt_dropout"):
         load_training_config(path)
 
 
 def test_repo_configs_validate_against_proto_schema() -> None:
-    load_data_config(Path("configs/data_ucf101_51va.yaml"))
-    load_wan_vae_config(Path("configs/wan_vae.yaml"))
-    load_latent_cache_config(Path("configs/latent_cache.yaml"))
-    load_model_config(Path("configs/model_dit.yaml"))
-    load_training_config(Path("configs/train_dit.yaml"))
+    load_data_config(Path("configs/data_ucf101_51va.json"))
+    load_wan_vae_config(Path("configs/wan_vae.json"))
+    load_latent_cache_config(Path("configs/latent_cache.json"))
+    load_model_config(Path("configs/model_dit.json"))
+    load_training_config(Path("configs/train_dit.json"))
 
 
-def test_proto_messages_expose_fields_used_by_yaml() -> None:
-    # Schema contract: YAML keys must match generated protobuf descriptors.
+def test_proto_messages_expose_fields_used_by_json() -> None:
+    # Schema contract: JSON keys must match generated protobuf descriptors.
     assert pb.ModelConfig.DESCRIPTOR.fields_by_name["dim"].type == 5  # int32
     assert pb.TrainingConfig.DESCRIPTOR.fields_by_name["learning_rate"].type == 1  # double
     assert pb.TrainingConfig.DESCRIPTOR.fields_by_name["precision"].enum_type is not None

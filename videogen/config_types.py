@@ -1,4 +1,4 @@
-"""Typed runtime configs; YAML is parsed and validated against proto schema."""
+"""Typed runtime configs; JSON is parsed and validated against proto schema."""
 
 from __future__ import annotations
 
@@ -165,7 +165,7 @@ class TrainingConfig:
     run_name: str = "dit_flow"
     output_dir: Path = Path("outputs/dit_flow")
     data_dir: Path = Path("data/latents/ucf101_51va")
-    model_config: Path = Path("configs/model_dit.yaml")
+    model_config: Path = Path("configs/model_dit.json")
     seed: int = 0
     batch_size: int = 16
     steps: int = 60000

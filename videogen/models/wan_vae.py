@@ -11,7 +11,7 @@ from typing import Sequence
 import torch
 import torch.nn as nn
 
-from vidgen.utils.dtypes import SUPPORTED_DTYPES, resolve_dtype
+from videogen.utils.dtypes import SUPPORTED_DTYPES, resolve_dtype
 
 
 def load_wan_vae_module(path: Path) -> ModuleType:
@@ -19,7 +19,7 @@ def load_wan_vae_module(path: Path) -> ModuleType:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Wan2.1 VAE module not found: {path}")
-    spec = importlib.util.spec_from_file_location("vidgen_wan_vae_module", path)
+    spec = importlib.util.spec_from_file_location("videogen_wan_vae_module", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load Wan2.1 VAE module from {path}")
     module = importlib.util.module_from_spec(spec)

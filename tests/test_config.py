@@ -1,20 +1,20 @@
-"""Tests for YAML -> dataclass config loading and dataset download orchestration."""
+"""Tests for JSON -> dataclass config loading and dataset download orchestration."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
-import yaml
+import json
 
-from vidgen.config import DataConfig, DatasetConfig, PreprocessConfig, load_data_config
-from vidgen.data.download import DatasetDownloader
+from videogen.config import DataConfig, DatasetConfig, PreprocessConfig, load_data_config
+from videogen.data.download import DatasetDownloader
 
 
 def test_load_data_config_builds_dataclasses(tmp_path: Path) -> None:
-    config_path = tmp_path / "data.yaml"
+    config_path = tmp_path / "data.json"
     config_path.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "dataset": {
                     "repo_id": "MTEB/UCF101-51VA",
@@ -90,8 +90,8 @@ def test_accepts_legacy_dataset_config() -> None:
 
 
 def test_missing_section_is_rejected(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
-    config_path.write_text(yaml.safe_dump({"dataset": {"repo_id": "a/b"}}))
+    config_path = tmp_path / "bad.json"
+    config_path.write_text(json.dumps({"dataset": {"repo_id": "a/b"}}))
 
     with pytest.raises(ValueError, match="preprocess"):
         load_data_config(config_path)

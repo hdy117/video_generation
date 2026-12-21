@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from vidgen.data.captions import CLASS_NAMES, TEMPLATES, CaptionBank
+from videogen.data.captions import CLASS_NAMES, TEMPLATES, CaptionBank
 
 
 def test_has_all_51_ucf101_classes() -> None:

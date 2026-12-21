@@ -1,8 +1,9 @@
-// Schema for all vidgen YAML configs (data, latent cache, model, training).
-// Regenerate with: PYTHONPATH=src python scripts/gen_proto.py
+// Schema for all videogen configs (data, latent cache, model, training).
+// Stubs:    PYTHONPATH=. python scripts/gen_proto.py
+// JSONs:    PYTHONPATH=. python scripts/gen_configs.py
 syntax = "proto3";
 
-package vidgen.config.v1;
+package videogen.config.v1;
 
 // ---------------------------------------------------------------------------
 // Shared
@@ -120,7 +121,7 @@ message TrainingConfig {
   optional string run_name = 1;
   optional string output_dir = 2;
   optional string data_dir = 3;          // latent/text cache directory
-  optional string model_config = 4;      // path to ModelConfig YAML
+  optional string model_config = 4;      // path to ModelConfig JSON
   optional int32 seed = 5;
   optional int32 batch_size = 6;
   optional int32 steps = 7;

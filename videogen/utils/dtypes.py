@@ -1,4 +1,4 @@
-"""Map YAML dtype names to torch dtypes."""
+"""Map config dtype names to torch dtypes."""
 
 from __future__ import annotations
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vidgen.data.frame_transform import FrameResizer
+from videogen.data.frame_transform import FrameResizer
 
 
 def test_resizes_to_160x120() -> None:

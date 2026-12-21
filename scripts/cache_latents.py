@@ -6,10 +6,10 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from vidgen.config import load_latent_cache_config
-from vidgen.factory import build_latent_cache_pipeline
+from videogen.config import load_latent_cache_config
+from videogen.factory import build_latent_cache_pipeline
 
-DEFAULT_CONFIG = Path("configs/latent_cache.yaml")
+DEFAULT_CONFIG = Path("configs/latent_cache.json")
 
 
 def parse_args() -> argparse.Namespace:

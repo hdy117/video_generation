@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Regenerate vidgen config protobuf stubs (.py + .pyi) from proto/*.proto."""
+"""Regenerate videogen config protobuf stubs (.py + .pyi) from proto/*.proto."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROTO_DIR = ROOT / "proto"
-OUT_DIR = ROOT / "src" / "vidgen" / "proto"
-PROTO_FILES = ("vidgen_config.proto",)
+OUT_DIR = ROOT / "videogen" / "proto"
+PROTO_FILES = ("videogen_config.proto",)
 
 
 def main() -> int:

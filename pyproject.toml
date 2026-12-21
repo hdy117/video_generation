@@ -1,12 +1,11 @@
 [project]
-name = "vidgen"
+name = "videogen"
 version = "0.1.0"
 description = "From-scratch tiny text-to-video model for learning"
 requires-python = ">=3.12"
 dependencies = [
     "torch",
     "numpy",
-    "PyYAML",
     "pyarrow",
     "av",
     "modelscope",
@@ -20,8 +19,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["videogen*"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["."]
 testpaths = ["tests"]

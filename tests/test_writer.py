@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vidgen.data.writer import MemmapClipWriter
+from videogen.data.writer import MemmapClipWriter
 
 
 def clip(value: int) -> np.ndarray:

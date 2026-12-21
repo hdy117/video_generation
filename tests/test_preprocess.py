@@ -7,9 +7,9 @@ import random
 import numpy as np
 import pytest
 
-from vidgen.data.frame_sampling import TemporalSampler
-from vidgen.data.frame_transform import FrameResizer
-from vidgen.data.preprocess import ClipPreprocessor, ShortClipError
+from videogen.data.frame_sampling import TemporalSampler
+from videogen.data.frame_transform import FrameResizer
+from videogen.data.preprocess import ClipPreprocessor, ShortClipError
 
 
 def _indexed_frames(

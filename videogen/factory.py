@@ -2,32 +2,32 @@
 
 from __future__ import annotations
 
-from vidgen.config import (
+from videogen.config import (
     ClipTextConfig,
     DataConfig,
     DatasetConfig,
     LatentCacheConfig,
     WanVaeConfig,
 )
-from vidgen.data.captions import CaptionBank
-from vidgen.data.download import DatasetDownloader
-from vidgen.data.exporter import ClipFileExporter
-from vidgen.data.frame_sampling import TemporalSampler
-from vidgen.data.frame_transform import FrameResizer
-from vidgen.data.latent_cache import LatentCachePipeline
-from vidgen.data.pipeline import PreprocessPipeline
-from vidgen.data.preprocess import ClipPreprocessor
-from vidgen.data.report import MetaWriter
-from vidgen.data.scanner import DatasetScanner
-from vidgen.data.selection import DurationSelector
-from vidgen.models.clip_text_encoder import ClipTextEncoder
-from vidgen.models.wan_vae import (
+from videogen.data.captions import CaptionBank
+from videogen.data.download import DatasetDownloader
+from videogen.data.exporter import ClipFileExporter
+from videogen.data.frame_sampling import TemporalSampler
+from videogen.data.frame_transform import FrameResizer
+from videogen.data.latent_cache import LatentCachePipeline
+from videogen.data.pipeline import PreprocessPipeline
+from videogen.data.preprocess import ClipPreprocessor
+from videogen.data.report import MetaWriter
+from videogen.data.scanner import DatasetScanner
+from videogen.data.selection import DurationSelector
+from videogen.models.clip_text_encoder import ClipTextEncoder
+from videogen.models.wan_vae import (
     WanVaeAdapter,
     load_wan_vae_module,
     resolve_dtype,
 )
-from vidgen.utils.preview import DataPreviewWriter
-from vidgen.utils.video_io import AvVideoReader
+from videogen.utils.preview import DataPreviewWriter
+from videogen.utils.video_io import AvVideoReader
 
 
 def build_downloader(config: DatasetConfig) -> DatasetDownloader:
@@ -88,7 +88,7 @@ def build_clip_exporter(config: DataConfig) -> ClipFileExporter:
 
 
 def build_data_preprocessor(config: DataConfig) -> PreprocessPipeline:
-    """Wire the preprocessing pipeline from the YAML-backed config."""
+    """Wire the preprocessing pipeline from the JSON-backed config."""
     preprocess = config.preprocess
     captions = CaptionBank()
     builder = ClipPreprocessor(

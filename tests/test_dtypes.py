@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vidgen.utils.dtypes import resolve_dtype
+from videogen.utils.dtypes import resolve_dtype
 
 
 def test_resolve_dtype_maps_names() -> None:

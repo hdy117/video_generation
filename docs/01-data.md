@@ -1,7 +1,7 @@
 # 01 — 数据说明（当前状态）
 
 > 基于 `data/processed/ucf101_51va/meta.json`（生成时间 2026-12-05T16:34:35Z）与重新抽检 `train.npy` / `test.npy` / `captions.json` / `clips/` 得到。
-> 数据规格以 `configs/data_ucf101_51va.yaml` 为准：**160×120，10 Hz，50 帧（5 秒），uint8，T-H-W-C**。
+> 数据规格以 `configs/data_ucf101_51va.json` 为准：**160×120，10 Hz，50 帧（5 秒），uint8，T-H-W-C**。
 > 当前只有数据阶段已实现；`models/`、`training/`、`sampling/` 尚未开始。
 
 ## 1. 数据来源
@@ -12,7 +12,7 @@
 | 原始位置 | `data/raw/ucf101_51va/`（5.1 GB，10 个 parquet shard，共 6,837 行） |
 | 原始字段 | `video`（bytes / HF Video struct）、`audio`、`label`（51 类 class label） |
 | 源视频 | UCF101 子集，统一 320×240；容器时长 1.2–71.0 s |
-| 类别数 | 51（`CLASS_NAMES`，定义见 `src/vidgen/data/captions.py`） |
+| 类别数 | 51（`CLASS_NAMES`，定义见 `videogen/data/captions.py`） |
 | 许可 | 仅研究/学习用途，**不得再分发原始视频**；`data/` 已加入 `.gitignore` |
 
 原始 shard 组成（`meta.json` 的 `dataset` / `splits`）：
@@ -180,17 +180,17 @@ data/
 ## 6. 复现命令
 
 ```bash
-# 依赖：pyproject.toml（pyarrow / av / Pillow / matplotlib / modelscope / PyYAML / numpy）
-pip install -e .            # 或运行脚本时加 PYTHONPATH=src
+# 依赖：pyproject.toml（pyarrow / av / Pillow / matplotlib / modelscope / protobuf / numpy）
+pip install -e .            # 或运行脚本时加 PYTHONPATH=.
 
-python scripts/download_dataset.py --config configs/data_ucf101_51va.yaml
-python scripts/preprocess.py       --config configs/data_ucf101_51va.yaml
-python scripts/export_clips.py     --config configs/data_ucf101_51va.yaml   # 仅重新导出 clips/
+python scripts/download_dataset.py --config configs/data_ucf101_51va.json
+python scripts/preprocess.py       --config configs/data_ucf101_51va.json
+python scripts/export_clips.py     --config configs/data_ucf101_51va.json   # 仅重新导出 clips/
 ```
 
 - `preprocess.py` 一次产出 `{split}.npy`、`{split}_labels.npy`、`{split}_ids.json`、`captions.json`、`meta.json`、`previews/`、`clips/`；
 - `export_clips.py` 只从已有数组重建 `clips/{split}/` 与 `index.json`（并将 `clip_files` 写回 `meta.json`）；
-- 预处理参数全部在 `configs/data_ucf101_51va.yaml` 的 `preprocess` 段，种子固定 `seed: 0`。
+- 预处理参数全部在 `configs/data_ucf101_51va.json` 的 `preprocess` 段，种子固定 `seed: 0`。
 
 ## 7. 对后续阶段的关键含义
 

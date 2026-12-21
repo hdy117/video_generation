@@ -1,15 +1,18 @@
-"""Load YAML configs, validated against the protobuf schema in proto/."""
+"""Load JSON configs, validated against the protobuf schema in proto/."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypeVar
 
-import yaml
-from google.protobuf import json_format
 from google.protobuf.message import Message
 
-from vidgen.config_types import (
+from videogen.config_proto import (
+    json_to_proto,
+    proto_to_dict,
+    proto_to_json,
+    write_proto_json,
+)
+from videogen.config_types import (
     ClipTextConfig,
     DataConfig,
     DatasetConfig,
@@ -19,22 +22,20 @@ from vidgen.config_types import (
     TrainingConfig,
     WanVaeConfig,
 )
-from vidgen.proto import vidgen_config_pb2 as pb
+from videogen.proto import videogen_config_pb2 as pb
 
-_T = TypeVar("_T", bound=Message)
-
-
-def _parse(path: Path, message_cls: type[_T]) -> _T:
-    """YAML -> dict -> protobuf; rejects unknown fields, wrong types, bad enums."""
-    raw = yaml.safe_load(Path(path).read_text())
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path}: config root must be a mapping")
-    message = message_cls()
-    try:
-        json_format.ParseDict(raw, message, ignore_unknown_fields=False)
-    except json_format.ParseError as exc:
-        raise ValueError(f"{path}: {exc}") from exc
-    return message
+__all__ = [
+    "load_data_config",
+    "load_wan_vae_config",
+    "load_clip_text_config",
+    "load_latent_cache_config",
+    "load_model_config",
+    "load_training_config",
+    "proto_to_dict",
+    "proto_to_json",
+    "json_to_proto",
+    "write_proto_json",
+]
 
 
 def _require_str(message: Message, field: str, path: Path) -> str:
@@ -77,8 +78,8 @@ def _clip_text(message: pb.ClipTextConfig, path: Path) -> ClipTextConfig:
 
 
 def load_data_config(path: Path) -> DataConfig:
-    """Parse the data YAML into dataclasses; reject missing sections early."""
-    message = _parse(path, pb.DataConfig)
+    """Parse the data JSON into dataclasses; reject missing sections early."""
+    message = json_to_proto(path, pb.DataConfig)
     if not message.HasField("dataset"):
         raise ValueError(f"{path}: missing 'dataset' section")
     if not message.HasField("preprocess"):
@@ -111,18 +112,18 @@ def load_data_config(path: Path) -> DataConfig:
 
 
 def load_wan_vae_config(path: Path) -> WanVaeConfig:
-    """Parse the Wan2.1 VAE YAML into a dataclass; reject bad fields early."""
-    return _wan_vae(_parse(path, pb.WanVaeConfig), path)
+    """Parse the Wan2.1 VAE JSON into a dataclass; reject bad fields early."""
+    return _wan_vae(json_to_proto(path, pb.WanVaeConfig), path)
 
 
 def load_clip_text_config(path: Path) -> ClipTextConfig:
-    """Parse the CLIP text YAML into a dataclass; reject bad fields early."""
-    return _clip_text(_parse(path, pb.ClipTextConfig), path)
+    """Parse the CLIP text JSON into a dataclass; reject bad fields early."""
+    return _clip_text(json_to_proto(path, pb.ClipTextConfig), path)
 
 
 def load_latent_cache_config(path: Path) -> LatentCacheConfig:
-    """Parse the latent cache YAML with nested vae/text sections."""
-    message = _parse(path, pb.LatentCacheConfig)
+    """Parse the latent cache JSON with nested vae/text sections."""
+    message = json_to_proto(path, pb.LatentCacheConfig)
     if not message.HasField("vae"):
         raise ValueError(f"{path}: missing 'vae' section")
     if not message.HasField("text"):
@@ -147,8 +148,8 @@ def load_latent_cache_config(path: Path) -> LatentCacheConfig:
 
 
 def load_model_config(path: Path) -> ModelConfig:
-    """Parse the DiT model YAML into a ModelConfig."""
-    message = _parse(path, pb.ModelConfig)
+    """Parse the DiT model JSON into a ModelConfig."""
+    message = json_to_proto(path, pb.ModelConfig)
     defaults = ModelConfig()
     fields = (
         "in_channels", "patch_size_t", "patch_size_h", "patch_size_w",
@@ -164,8 +165,8 @@ def load_model_config(path: Path) -> ModelConfig:
 
 
 def load_training_config(path: Path) -> TrainingConfig:
-    """Parse the DiT training YAML into a TrainingConfig."""
-    message = _parse(path, pb.TrainingConfig)
+    """Parse the DiT training JSON into a TrainingConfig."""
+    message = json_to_proto(path, pb.TrainingConfig)
     defaults = TrainingConfig()
     scalar_fields = (
         "run_name", "seed", "batch_size", "steps", "learning_rate",

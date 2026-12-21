@@ -7,7 +7,7 @@
 >
 > **2026-12-06 数据策略变更（用户决定）**：预处理改为源视频 320×240 → **resize 160×120**；5 秒窗口（10 Hz，50 帧）；**短于 5 秒的 clip 直接丢弃，不再 last-frame pad**。
 >
-> **2026-12-21 架构变更（用户决定）**：VAE 不再自训（下文第 5.2 节 tiny 3D VAE 的 loss / 训练细节已不再适用），改为 **frozen Wan2.1 VAE**（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `src/vidgen/models/wan_vae.py` 的 `WanVaeAdapter` 接入，不改 `vae/wan2.1/` 源码）。Wan-VAE：3D causal，**spatial 8× / temporal 4×**，**16 latent channels**，126.9M 参数，bf16 autocast（权重 fp32 冻结）。帧数硬约束 **`T = 4k + 1`**（且 H、W 被 8 整除）；数据 50 帧编码前裁成 **49 帧**（丢弃最后一帧），得到 latent `[B, 16, 13, 15, 20]`（已按 Wan per-channel mean/std 标准化）。文本编码仍为 frozen CLIP ViT-B/32，且已离线缓存。下文保留的 128×128 / 8ch / tiny VAE 推导仅作历史对照；实际以 `configs/*.yaml`、`docs/01-data.md`、`docs/02-latent-cache.md` 为准。
+> **2026-12-21 架构变更（用户决定）**：VAE 不再自训（下文第 5.2 节 tiny 3D VAE 的 loss / 训练细节已不再适用），改为 **frozen Wan2.1 VAE**（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `videogen/models/wan_vae.py` 的 `WanVaeAdapter` 接入，不改 `vae/wan2.1/` 源码）。Wan-VAE：3D causal，**spatial 8× / temporal 4×**，**16 latent channels**，126.9M 参数，bf16 autocast（权重 fp32 冻结）。帧数硬约束 **`T = 4k + 1`**（且 H、W 被 8 整除）；数据 50 帧编码前裁成 **49 帧**（丢弃最后一帧），得到 latent `[B, 16, 13, 15, 20]`（已按 Wan per-channel mean/std 标准化）。文本编码仍为 frozen CLIP ViT-B/32，且已离线缓存。下文保留的 128×128 / 8ch / tiny VAE 推导仅作历史对照；实际以 `configs/*.json`、`docs/01-data.md`、`docs/02-latent-cache.md` 为准。
 
 ---
 
@@ -201,7 +201,7 @@ flowchart LR
 
 ### 5.2 VAE（已改为 frozen Wan2.1 VAE）
 
-> **2026-12-21 起，本节实际使用 `WanVaeAdapter`（`src/vidgen/models/wan_vae.py`）包装的 frozen Wan2.1 VAE**：3D causal，spatial 8× / temporal 4×，16 latent channels，126.9M 参数，bf16 autocast。接口契约：`video float [B,3,T,H,W] ∈ [-1,1]`，`T = 4k+1`、`H % 8 == 0`、`W % 8 == 0` → `latent float [B,16,(T-1)//4+1,H/8,W/8]`（已按 Wan mean/std 标准化）；`decode` 反向并 clamp 到 `[-1,1]`。数据 50 帧 → 裁成 49 帧 → latent `[B,16,13,15,20]`。实测 160×120/49 帧：PSNR ≈ 34.9 dB，encode+decode peak VRAM ≈ 0.92 GB，bf16 单条 encode ≈ 0.18 s / decode ≈ 0.26 s。
+> **2026-12-21 起，本节实际使用 `WanVaeAdapter`（`videogen/models/wan_vae.py`）包装的 frozen Wan2.1 VAE**：3D causal，spatial 8× / temporal 4×，16 latent channels，126.9M 参数，bf16 autocast。接口契约：`video float [B,3,T,H,W] ∈ [-1,1]`，`T = 4k+1`、`H % 8 == 0`、`W % 8 == 0` → `latent float [B,16,(T-1)//4+1,H/8,W/8]`（已按 Wan mean/std 标准化）；`decode` 反向并 clamp 到 `[-1,1]`。数据 50 帧 → 裁成 49 帧 → latent `[B,16,13,15,20]`。实测 160×120/49 帧：PSNR ≈ 34.9 dB，encode+decode peak VRAM ≈ 0.92 GB，bf16 单条 encode ≈ 0.18 s / decode ≈ 0.26 s。
 > 下文 5.2.1–5.2.4 为原自训 tiny 3D VAE 方案，仅作历史对照保留，**不再实现、不参与训练**。
 
 #### 5.2.1 结构（历史：tiny 3D VAE，已废弃）
@@ -312,7 +312,7 @@ flowchart TB
 #### 5.3.4 Text encoder
 
 - **Frozen CLIP ViT-B/32**（ModelScope `openai-mirror/clip-vit-base-patch32`，已下载到 `ckpt/clip-vit-base-patch32`）。
-- 实现：`ClipTextEncoder`（`src/vidgen/models/clip_text_encoder.py`），只加载 text tower（`CLIPTextModel`，63M 参数，冻结），输出 `EncodedText(embeddings [N, 77, 512], attention_mask [N, 77])`。
+- 实现：`ClipTextEncoder`（`videogen/models/clip_text_encoder.py`），只加载 text tower（`CLIPTextModel`，63M 参数，冻结），输出 `EncodedText(embeddings [N, 77, 512], attention_mask [N, 77])`。
 - Text hidden states：`[B, 77, 512]`；用 linear 投影到 `384`，作为 cross-attention 的 K/V。
 - 保留 attention mask，屏蔽 padding tokens（缓存中为 `text_mask.npy`）。
 - Text dropout：训练时 10% 换成空 prompt 的 embedding（缓存第 357 行），供 CFG 使用。
@@ -464,7 +464,7 @@ flowchart LR
 2. 打开 gradient checkpointing（逐 DiT block）。
 3. DiT 宽度：384 → 320；block 数 12 → 10。
 4. 打开/关闭 `torch.compile`（编译时间换运行速度，先 benchmark 再决定）。
-5. 缓存阶段若 VAE encode OOM：降 `latent_cache.yaml` 的 `batch_size` 8 → 4 → 2。
+5. 缓存阶段若 VAE encode OOM：降 `latent_cache.json` 的 `batch_size` 8 → 4 → 2。
 6. 若仍 OOM：DiT patch 改为 1×1（tokens 3,900）不可取；改用 temporal/spatial 分摊 attention 或进一步降宽度。
 
 ### 6.4 时间预算（粗略）
@@ -489,7 +489,7 @@ flowchart LR
 ### 6.6 可复现性
 
 - 所有随机源固定 seed（Python / NumPy / PyTorch / CUDA）。
-- 每次 run 保存 `config.yaml`、`git` 状态（若启用了 git）、数据统计 JSON。
+- 每次 run 保存 `config.json`、`git` 状态（若启用了 git）、数据统计 JSON。
 - 训练日志写 `outputs/{run_name}/`，包含 `metrics.csv`、`samples/`、`checkpoints/`。
 - **不主动 commit / push**；除非你明确要求。
 
@@ -535,24 +535,25 @@ video_generation/
 │   ├── 04-training.md              # 超参、显存、日志、故障排查
 │   └── 05-results.md               # 训练曲线、样例、评估
 ├── proto/
-│   └── vidgen_config.proto         # config schema（data / latent cache / model / training）
+│   └── videogen_config.proto         # config schema（data / latent cache / model / training）
 ├── configs/
-│   ├── data_ucf101_51va.yaml
-│   ├── wan_vae.yaml
-│   ├── latent_cache.yaml
-│   ├── model_dit.yaml              # DiT model config
-│   └── train_dit.yaml              # DiT training config
+│   ├── data_ucf101_51va.json
+│   ├── wan_vae.json
+│   ├── latent_cache.json
+│   ├── model_dit.json              # DiT model config
+│   └── train_dit.json              # DiT training config
 ├── scripts/                        # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
 │   ├── export_clips.py
 │   ├── cache_latents.py
 │   ├── gen_proto.py                # regenerate protobuf .py/.pyi
+│   ├── gen_configs.py              # generate configs/*.json from proto
 │   ├── bench.py
 │   ├── train_dit.py
 │   ├── sample.py
 │   └── evaluate.py
-├── src/vidgen/
+├── videogen/
 │   ├── interfaces/                 # Protocol / ABC only, zero implementation
 │   │   ├── data.py                 # ClipDataset / LatentDataset
 │   │   ├── logger.py               # MetricsLogger
@@ -577,9 +578,9 @@ video_generation/
 │   │   ├── euler.py                # Euler ODE
 │   │   └── cfg.py                  # classifier-free guidance
 │   ├── proto/                      # generated protobuf (do not edit)
-│   │   ├── vidgen_config_pb2.py
-│   │   └── vidgen_config_pb2.pyi
-│   ├── config.py                   # YAML -> proto validate -> dataclass
+│   │   ├── videogen_config_pb2.py
+│   │   └── videogen_config_pb2.pyi
+│   ├── config.py                   # JSON -> proto validate -> dataclass
 │   ├── config_types.py             # frozen dataclass configs
 │   ├── factory.py                  # build_* from config
 │   └── utils/
@@ -605,7 +606,7 @@ video_generation/
 - `av`（PyAV，视频解码/编码）
 - `tensorboard`（训练曲线）
 - `datasets`（可选；若 parquet 的 HF `Video` feature 需要它来解码）
-- `PyYAML`（配置）
+- JSON 标准库 + `protobuf`（配置 schema 校验）
 - CLIP 权重：`modelscope.hub.snapshot_download("openai-mirror/clip-vit-base-patch32")`（已下载到 `ckpt/clip-vit-base-patch32`，`ckpt/` 已 gitignore）
 - Wan2.1 VAE 权重：`vae/wan2.1/ckpt/Wan2.1_VAE.pth`（已有，不改 `vae/wan2.1/` 源码）
 - LPIPS：VAE 已冻结，不再需要 LPIPS
@@ -619,7 +620,7 @@ video_generation/
 | **文本条件太弱**：51 类模板句信息量低，模型可能忽略 prompt | 生成不可控，CFG 无效 | 每类 5–8 个模板；10% prompt dropout；用 CLIPScore 和换 prompt 测试监控；必要时改为 class embedding + text embedding 混合 |
 | **VAE 重建质量** | 生成上限被 frozen Wan2.1 VAE 锁死 | 实测 PSNR 34.9 dB，已满足；无需训练 |
 | **Wan2.1 VAE 帧数不满足 `4k+1`** | 原生 encoder 静默丢帧 | `WanVaeAdapter` 强制校验 `T % 4 == 1`、`H/W % 8 == 0`，不满足抛 `ValueError`；数据 50 帧裁成 49 帧 |
-| **缓存 encode 阶段 OOM** | 无法生成缓存 | `latent_cache.yaml` 的 `batch_size` 8→4→2（实测 bs=8 peak ≈ 2.9 GB） |
+| **缓存 encode 阶段 OOM** | 无法生成缓存 | `latent_cache.json` 的 `batch_size` 8→4→2（实测 bs=8 peak ≈ 2.9 GB） |
 | **DiT 采样全是噪声** | 训练失败 | 先 overfit 8 clips；检查 latent normalization、timestep embedding、flow 方向（`x1 - x0` 的符号）、EMA |
 | **UCF101-51VA 中 ≥5s 的片段太少** | 数据量不足 | 先统计；短片段 last-frame pad 并标记；或升级到完整 UCF101（39.5 GB） |
 | **parquet 里的 video 解码路径不确定** | 预处理卡住 | 用 `pyarrow` 检查 schema；必要时用 `datasets` + `av` 逐条解码；先下载 1 个 shard 做 smoke test |
@@ -669,13 +670,13 @@ pytest tests/ -q
 ### 11.3 完整验证
 
 ```bash
-python scripts/download_dataset.py --config configs/data_ucf101_51va.yaml
-python scripts/preprocess.py --config configs/data_ucf101_51va.yaml
-python scripts/cache_latents.py --config configs/latent_cache.yaml
-python scripts/bench.py --config configs/model_dit.yaml
-python scripts/train_dit.py --config configs/train_dit.yaml
-python scripts/sample.py --config configs/train_dit.yaml --prompt "a person playing the cello" --seed 0
-python scripts/evaluate.py --config configs/train_dit.yaml
+python scripts/download_dataset.py --config configs/data_ucf101_51va.json
+python scripts/preprocess.py --config configs/data_ucf101_51va.json
+python scripts/cache_latents.py --config configs/latent_cache.json
+python scripts/bench.py --config configs/model_dit.json
+python scripts/train_dit.py --config configs/train_dit.json
+python scripts/sample.py --config configs/train_dit.json --prompt "a person playing the cello" --seed 0
+python scripts/evaluate.py --config configs/train_dit.json
 ```
 
 **预期输出：**

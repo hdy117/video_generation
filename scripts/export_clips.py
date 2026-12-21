@@ -7,10 +7,10 @@ import argparse
 import json
 from pathlib import Path
 
-from vidgen.config import load_data_config
-from vidgen.factory import build_clip_exporter
+from videogen.config import load_data_config
+from videogen.factory import build_clip_exporter
 
-DEFAULT_CONFIG = Path("configs/data_ucf101_51va.yaml")
+DEFAULT_CONFIG = Path("configs/data_ucf101_51va.json")
 
 
 def parse_args() -> argparse.Namespace:

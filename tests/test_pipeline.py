@@ -10,9 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from vidgen.config import DataConfig, DatasetConfig, PreprocessConfig
-from vidgen.data.captions import CLASS_NAMES
-from vidgen.factory import build_data_preprocessor
+from videogen.config import DataConfig, DatasetConfig, PreprocessConfig
+from videogen.data.captions import CLASS_NAMES
+from videogen.factory import build_data_preprocessor
 
 
 def write_split(

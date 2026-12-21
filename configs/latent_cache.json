@@ -1,0 +1,24 @@
+{
+  "source_dir": "data/processed/ucf101_51va",
+  "output_dir": "data/latents/ucf101_51va",
+  "splits": [
+    "train",
+    "test"
+  ],
+  "encode_frames": 49,
+  "batch_size": 8,
+  "save_dtype": "float16",
+  "vae": {
+    "vae_checkpoint": "vae/wan2.1/ckpt/Wan2.1_VAE.pth",
+    "vae_module_path": "vae/wan2.1/wan/modules/vae.py",
+    "z_dim": 16,
+    "device": "cuda",
+    "dtype": "bfloat16"
+  },
+  "text": {
+    "model_dir": "ckpt/clip-vit-base-patch32",
+    "max_length": 77,
+    "device": "cuda",
+    "dtype": "bfloat16"
+  }
+}

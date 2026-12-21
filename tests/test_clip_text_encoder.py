@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 import torch
-import yaml
+import json
 from transformers import CLIPTextConfig as HFClipTextConfig
 from transformers import CLIPTextModel, CLIPTokenizer
 from transformers import logging as hf_logging
 
-from vidgen.config import ClipTextConfig, load_clip_text_config
-from vidgen.factory import build_clip_text_encoder
-from vidgen.models.clip_text_encoder import ClipTextEncoder, EncodedText
+from videogen.config import ClipTextConfig, load_clip_text_config
+from videogen.factory import build_clip_text_encoder
+from videogen.models.clip_text_encoder import ClipTextEncoder, EncodedText
 
 hf_logging.set_verbosity_error()
 
@@ -62,9 +62,9 @@ def encoder(tiny_clip_dir: Path) -> ClipTextEncoder:
 
 
 def test_load_clip_text_config_builds_dataclass(tmp_path: Path) -> None:
-    config_path = tmp_path / "clip.yaml"
+    config_path = tmp_path / "clip.json"
     config_path.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "model_dir": "ckpt/clip-vit-base-patch32",
                 "max_length": 77,
@@ -84,8 +84,8 @@ def test_load_clip_text_config_builds_dataclass(tmp_path: Path) -> None:
 
 
 def test_load_clip_text_config_applies_defaults(tmp_path: Path) -> None:
-    config_path = tmp_path / "clip.yaml"
-    config_path.write_text(yaml.safe_dump({"model_dir": "ckpt/clip"}))
+    config_path = tmp_path / "clip.json"
+    config_path.write_text(json.dumps({"model_dir": "ckpt/clip"}))
 
     config = load_clip_text_config(config_path)
 
@@ -95,17 +95,17 @@ def test_load_clip_text_config_applies_defaults(tmp_path: Path) -> None:
 
 
 def test_load_clip_text_config_rejects_missing_model_dir(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
-    config_path.write_text(yaml.safe_dump({"max_length": 77}))
+    config_path = tmp_path / "bad.json"
+    config_path.write_text(json.dumps({"max_length": 77}))
 
     with pytest.raises(ValueError, match="model_dir"):
         load_clip_text_config(config_path)
 
 
 def test_load_clip_text_config_rejects_bad_max_length(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
+    config_path = tmp_path / "bad.json"
     config_path.write_text(
-        yaml.safe_dump({"model_dir": "ckpt/clip", "max_length": 0})
+        json.dumps({"model_dir": "ckpt/clip", "max_length": 0})
     )
 
     with pytest.raises(ValueError, match="max_length"):
@@ -113,9 +113,9 @@ def test_load_clip_text_config_rejects_bad_max_length(tmp_path: Path) -> None:
 
 
 def test_load_clip_text_config_rejects_unknown_dtype(tmp_path: Path) -> None:
-    config_path = tmp_path / "bad.yaml"
+    config_path = tmp_path / "bad.json"
     config_path.write_text(
-        yaml.safe_dump({"model_dir": "ckpt/clip", "dtype": "int8"})
+        json.dumps({"model_dir": "ckpt/clip", "dtype": "int8"})
     )
 
     with pytest.raises(ValueError, match="dtype"):

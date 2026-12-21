@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vidgen.utils.video_io import AvVideoReader
+from videogen.utils.video_io import AvVideoReader
 
 
 def test_read_decodes_all_frames(video_bytes_factory) -> None:

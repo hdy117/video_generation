@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vidgen.data.captions import CLASS_NAMES, CaptionBank
-from vidgen.data.exporter import ClipFileExporter
-from vidgen.utils.video_io import AvVideoReader
+from videogen.data.captions import CLASS_NAMES, CaptionBank
+from videogen.data.exporter import ClipFileExporter
+from videogen.utils.video_io import AvVideoReader
 
 
 def write_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:

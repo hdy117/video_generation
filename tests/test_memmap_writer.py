@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vidgen.utils.memmap_writer import MemmapArrayWriter
+from videogen.utils.memmap_writer import MemmapArrayWriter
 
 
 def test_writes_float16_items_and_compacts(tmp_path: Path) -> None:

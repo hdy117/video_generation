@@ -9,21 +9,21 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-import yaml
+import json
 from transformers import CLIPTextConfig as HFClipTextConfig
 from transformers import CLIPTextModel, CLIPTokenizer
 from transformers import logging as hf_logging
 
-from vidgen.config import (
+from videogen.config import (
     ClipTextConfig,
     LatentCacheConfig,
     WanVaeConfig,
     load_latent_cache_config,
 )
-from vidgen.data.captions import CLASS_NAMES
-from vidgen.data.latent_cache import LatentCachePipeline, LatentCacheReport
-from vidgen.models.clip_text_encoder import ClipTextEncoder
-from vidgen.models.wan_vae import WanVaeAdapter, load_wan_vae_module
+from videogen.data.captions import CLASS_NAMES
+from videogen.data.latent_cache import LatentCachePipeline, LatentCacheReport
+from videogen.models.clip_text_encoder import ClipTextEncoder
+from videogen.models.wan_vae import WanVaeAdapter, load_wan_vae_module
 
 hf_logging.set_verbosity_error()
 warnings.filterwarnings("ignore")
@@ -37,12 +37,12 @@ HEIGHT = 8
 WIDTH = 8
 
 
-def _write_yaml(path: Path, payload: dict) -> Path:
-    path.write_text(yaml.safe_dump(payload))
+def _write_json(path: Path, payload: dict) -> Path:
+    path.write_text(json.dumps(payload))
     return path
 
 
-def _base_yaml() -> dict:
+def _base_json() -> dict:
     return {
         "source_dir": "data/processed/ucf101_51va",
         "output_dir": "data/latents/ucf101_51va",
@@ -67,7 +67,7 @@ def _base_yaml() -> dict:
 
 
 def test_load_latent_cache_config_parses_nested_sections(tmp_path: Path) -> None:
-    path = _write_yaml(tmp_path / "cache.yaml", _base_yaml())
+    path = _write_json(tmp_path / "cache.json", _base_json())
 
     config = load_latent_cache_config(path)
 
@@ -84,9 +84,9 @@ def test_load_latent_cache_config_parses_nested_sections(tmp_path: Path) -> None
 
 
 def test_load_latent_cache_config_rejects_missing_sections(tmp_path: Path) -> None:
-    payload = _base_yaml()
+    payload = _base_json()
     del payload["text"]
-    path = _write_yaml(tmp_path / "bad.yaml", payload)
+    path = _write_json(tmp_path / "bad.json", payload)
 
     with pytest.raises(ValueError, match="text"):
         load_latent_cache_config(path)
@@ -95,18 +95,18 @@ def test_load_latent_cache_config_rejects_missing_sections(tmp_path: Path) -> No
 def test_load_latent_cache_config_rejects_bad_encode_frames(
     tmp_path: Path,
 ) -> None:
-    payload = _base_yaml()
+    payload = _base_json()
     payload["encode_frames"] = 50
-    path = _write_yaml(tmp_path / "bad.yaml", payload)
+    path = _write_json(tmp_path / "bad.json", payload)
 
     with pytest.raises(ValueError, match="T % 4 == 1"):
         load_latent_cache_config(path)
 
 
 def test_load_latent_cache_config_rejects_bad_batch_size(tmp_path: Path) -> None:
-    payload = _base_yaml()
+    payload = _base_json()
     payload["batch_size"] = 0
-    path = _write_yaml(tmp_path / "bad.yaml", payload)
+    path = _write_json(tmp_path / "bad.json", payload)
 
     with pytest.raises(ValueError, match="batch_size"):
         load_latent_cache_config(path)
@@ -115,16 +115,16 @@ def test_load_latent_cache_config_rejects_bad_batch_size(tmp_path: Path) -> None
 def test_load_latent_cache_config_rejects_bad_save_dtype(
     tmp_path: Path,
 ) -> None:
-    payload = _base_yaml()
+    payload = _base_json()
     payload["save_dtype"] = "int8"
-    path = _write_yaml(tmp_path / "bad.yaml", payload)
+    path = _write_json(tmp_path / "bad.json", payload)
 
     with pytest.raises(ValueError, match="save_dtype"):
         load_latent_cache_config(path)
 
 
 def test_config_file_in_repo_is_valid() -> None:
-    config = load_latent_cache_config(Path("configs/latent_cache.yaml"))
+    config = load_latent_cache_config(Path("configs/latent_cache.json"))
 
     assert config.encode_frames == 49
     assert config.splits == ("train", "test")

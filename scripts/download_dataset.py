@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from vidgen.config import load_data_config
-from vidgen.data.parquet_source import ParquetVideoSource, discover_split_files
-from vidgen.factory import build_downloader
+from videogen.config import load_data_config
+from videogen.data.parquet_source import ParquetVideoSource, discover_split_files
+from videogen.factory import build_downloader
 
-DEFAULT_CONFIG = Path("configs/data_ucf101_51va.yaml")
+DEFAULT_CONFIG = Path("configs/data_ucf101_51va.json")
 
 
 def parse_args() -> argparse.Namespace:
