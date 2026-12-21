@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from vg.models import CrossAttentionFast, SelfAttentionFast
-from vg.models.transformer_fast import AttentionBase
+from vg.models.attention_base import AttentionBase
 
 D_MODEL: int = 32
 N_HEAD: int = 4
