@@ -23,6 +23,10 @@ class AttentionBase(nn.Module):
                 f"ffn_factor must be greater than 0. ffn_factor={ffn_factor}"
             )
 
+        # pre check ffn factor dtype
+        if not isinstance(ffn_factor, int):
+            raise ValueError(f"ffn_factor must be an integer. ffn_factor={ffn_factor}")
+
         self.d_model: int = d_model
         self.n_head: int = n_head
         self.n_kv_head: int = n_kv_head
@@ -436,8 +440,10 @@ class CrossAttentionFast(AttentionBase):
     ) -> torch.Tensor:
         """校验并规范化 attn_mask，使其可传给 SDPA。
 
-        支持输入形状: [B, n_tokens_kv] / [B, 1, n_tokens_kv] / [B, 1, 1, n_tokens_kv]；
-        输出统一为 [B, 1, 1, n_tokens_kv]（bool: True=保留；float: additive）。
+        支持输入形状: [B, n_tokens_kv] / [B, Lq, n_tokens_kv] / [B, 1, 1, n_tokens_kv]；
+        输出统一为 4D；bool: True=保留，float: additive。
+        int 类型（如 text_mask.npy 的 uint8：1=有效，0=padding）会转成 bool。
+        mask 会被迁到与 x 相同的 device。
         """
         if attn_mask.shape[-1] != n_tokens_kv:
             raise ValueError(
@@ -445,6 +451,9 @@ class CrossAttentionFast(AttentionBase):
                 f"n_tokens_kv ({n_tokens_kv})"
             )
         mask: torch.Tensor = attn_mask
+        # text_mask.npy 是 uint8，SDPA 只接受 bool / float；1 -> True，0 -> False
+        if not mask.dtype.is_floating_point and mask.dtype != torch.bool:
+            mask = mask.bool()
         if mask.ndim == 2:
             mask = mask[:, None, None, :]
         elif mask.ndim == 3:
@@ -458,4 +467,7 @@ class CrossAttentionFast(AttentionBase):
             raise ValueError(
                 f"attn_mask batch ({mask.shape[0]}) must be 1 or " f"x batch ({batch})"
             )
+        # mask 可能来自 numpy/CPU（如缓存的 text_mask.npy），与模型 device 对齐
+        if mask.device != x.device:
+            mask = mask.to(device=x.device)
         return mask

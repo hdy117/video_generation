@@ -223,3 +223,65 @@ def test_cross_attention_rejects_mask_with_wrong_kv_length() -> None:
 
     with pytest.raises(ValueError, match="attn_mask"):
         module(x, x_kv, attn_mask=bad_mask)
+
+
+def test_cross_attention_accepts_uint8_mask_like_text_cache() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    # text_mask.npy 的 dtype 是 uint8（1 = 有效 token，0 = padding）
+    mask_u8: torch.Tensor = torch.zeros(2, 1, 1, 9, dtype=torch.uint8)
+    mask_u8[:, :, :, :4] = 1
+    mask_bool: torch.Tensor = mask_u8.bool()
+
+    out_u8: torch.Tensor = module(x, x_kv, attn_mask=mask_u8)
+    out_bool: torch.Tensor = module(x, x_kv, attn_mask=mask_bool)
+
+    assert torch.allclose(out_u8, out_bool, atol=1e-6)
+
+
+def test_cross_attention_uint8_mask_actually_masks_padding() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_u8: torch.Tensor = torch.zeros(2, 9, dtype=torch.uint8)
+    mask_u8[:, :4] = 1
+
+    baseline: torch.Tensor = module(x, x_kv, attn_mask=mask_u8)
+    x_kv_changed: torch.Tensor = x_kv.clone()
+    x_kv_changed[:, 4:] += 100.0
+    out: torch.Tensor = module(x, x_kv_changed, attn_mask=mask_u8)
+
+    assert torch.allclose(out, baseline, atol=1e-5)
+
+
+def test_prepare_attn_mask_moves_mask_to_query_device() -> None:
+    # 用 meta device 模拟「mask 与 query 不同设备」，不需要真实 GPU
+    x_meta: torch.Tensor = torch.empty(2, 5, D_MODEL, device="meta")
+    mask_cpu: torch.Tensor = torch.ones(2, 1, 1, 9, dtype=torch.bool)
+
+    prepared: torch.Tensor = CrossAttentionFast._prepare_attn_mask(
+        mask_cpu, x_meta, 9
+    )
+
+    assert prepared.device == x_meta.device
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_cross_attention_accepts_cpu_mask_on_cuda_model() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).cuda().eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL, device="cuda")
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL, device="cuda")
+    mask_cpu: torch.Tensor = torch.zeros(2, 9, dtype=torch.uint8)
+    mask_cpu[:, :4] = 1
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=mask_cpu)
+
+    assert out.shape == (2, 5, D_MODEL)
+    assert torch.isfinite(out).all()
