@@ -8,16 +8,16 @@ import pytest
 import torch
 import json
 
-from videogen.config import WanVaeConfig, load_wan_vae_config
-from videogen.factory import build_wan_vae
-from videogen.models.wan_vae import (
+from vg.config import WanVaeConfig, load_wan_vae_config
+from vg.factory import build_wan_vae
+from vg.models.wan_vae import (
     WanVaeAdapter,
     load_wan_vae_module,
     resolve_dtype,
 )
 
-WAN_VAE_MODULE_PATH = Path("vae/wan2.1/wan/modules/vae.py")
-WAN_VAE_CHECKPOINT = Path("vae/wan2.1/ckpt/Wan2.1_VAE.pth")
+WAN_VAE_MODULE_PATH: Path = Path("vae/wan2.1/wan/modules/vae.py")
+WAN_VAE_CHECKPOINT: Path = Path("vae/wan2.1/ckpt/Wan2.1_VAE.pth")
 
 
 @pytest.fixture(scope="module")

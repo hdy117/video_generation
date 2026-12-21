@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from videogen.data.captions import CLASS_NAMES
-from videogen.utils.preview import DataPreviewWriter
+from vg.data.captions import CLASS_NAMES
+from vg.utils.preview import DataPreviewWriter
 
 
 def test_saves_clip_grid(tmp_path: Path) -> None:

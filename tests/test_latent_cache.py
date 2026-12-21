@@ -14,27 +14,27 @@ from transformers import CLIPTextConfig as HFClipTextConfig
 from transformers import CLIPTextModel, CLIPTokenizer
 from transformers import logging as hf_logging
 
-from videogen.config import (
+from vg.config import (
     ClipTextConfig,
     LatentCacheConfig,
     WanVaeConfig,
     load_latent_cache_config,
 )
-from videogen.data.captions import CLASS_NAMES
-from videogen.data.latent_cache import LatentCachePipeline, LatentCacheReport
-from videogen.models.clip_text_encoder import ClipTextEncoder
-from videogen.models.wan_vae import WanVaeAdapter, load_wan_vae_module
+from vg.data.captions import CLASS_NAMES
+from vg.data.latent_cache import LatentCachePipeline, LatentCacheReport
+from vg.models.clip_text_encoder import ClipTextEncoder
+from vg.models.wan_vae import WanVaeAdapter, load_wan_vae_module
 
 hf_logging.set_verbosity_error()
 warnings.filterwarnings("ignore")
 
-WAN_VAE_MODULE_PATH = Path("vae/wan2.1/wan/modules/vae.py")
-NUM_PROMPTS = 51 * 7 + 1
-TEXT_MAX_LENGTH = 16
-TEXT_HIDDEN = 16
-ENCODE_FRAMES = 5
-HEIGHT = 8
-WIDTH = 8
+WAN_VAE_MODULE_PATH: Path = Path("vae/wan2.1/wan/modules/vae.py")
+NUM_PROMPTS: int = 51 * 7 + 1
+TEXT_MAX_LENGTH: int = 16
+TEXT_HIDDEN: int = 16
+ENCODE_FRAMES: int = 5
+HEIGHT: int = 8
+WIDTH: int = 8
 
 
 def _write_json(path: Path, payload: dict) -> Path:
@@ -237,7 +237,7 @@ def _make_config(
 
 
 @pytest.fixture
-def pipeline_inputs(tmp_path: Path, tiny_clip_dir: Path):
+def pipeline_inputs(tmp_path: Path, tiny_clip_dir: Path) -> tuple[LatentCacheConfig, Path, ClipTextEncoder]:
     if not WAN_VAE_MODULE_PATH.is_file():
         pytest.skip("Wan2.1 source tree not available")
     source_dir = _make_source(tmp_path, {"train": 3, "test": 1})
@@ -250,7 +250,8 @@ def pipeline_inputs(tmp_path: Path, tiny_clip_dir: Path):
 
 
 def test_pipeline_writes_latents_text_and_meta(
-    pipeline_inputs, tiny_vae: WanVaeAdapter
+    pipeline_inputs: tuple[LatentCacheConfig, Path, ClipTextEncoder],
+    tiny_vae: WanVaeAdapter,
 ) -> None:
     config, output_dir, text_encoder = pipeline_inputs
     pipeline = LatentCachePipeline(config, vae=tiny_vae, text_encoder=text_encoder)
@@ -300,7 +301,8 @@ def test_pipeline_writes_latents_text_and_meta(
 
 
 def test_latent_values_match_direct_vae_encode(
-    pipeline_inputs, tiny_vae: WanVaeAdapter
+    pipeline_inputs: tuple[LatentCacheConfig, Path, ClipTextEncoder],
+    tiny_vae: WanVaeAdapter,
 ) -> None:
     config, output_dir, text_encoder = pipeline_inputs
     LatentCachePipeline(config, vae=tiny_vae, text_encoder=text_encoder).run()

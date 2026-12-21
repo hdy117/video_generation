@@ -1,15 +1,26 @@
-"""Typed runtime configs; JSON is parsed and validated against proto schema."""
+"""运行时配置 dataclass 定义。
+
+JSON 配置先经 proto（``vg_config.proto``）校验，再转换为这里的 frozen dataclass。
+所有 dataclass 不可变，可安全在组件之间传递。
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_DTYPES = ("float32", "float16", "bfloat16")
+# 支持的精度名称（与 proto 中的 DType 枚举名一致）
+_DTYPES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 
 
 @dataclass(frozen=True)
 class DatasetConfig:
+    """数据集下载配置。
+
+    raw_dir: 本地存放 parquet shard 的根目录。
+    allow_patterns: 传给 ModelScope 的文件匹配模式。
+    """
+
     repo_id: str
     raw_dir: Path
     allow_patterns: tuple[str, ...] = ("data/*.parquet",)
@@ -17,6 +28,13 @@ class DatasetConfig:
 
 @dataclass(frozen=True)
 class PreprocessConfig:
+    """视频预处理配置（解码 → 10 Hz 采样 → resize → 固定帧数窗口）。
+
+    output_dir: 预处理产物目录。
+    num_frames / frame_width / frame_height: 目标规格（50 帧 / 160×120）。
+    prefer_min_duration_s: 只保留时长 >= 该值的 clip；更短的直接丢弃。
+    """
+
     output_dir: Path
     target_fps: float = 10.0
     num_frames: int = 50
@@ -31,6 +49,8 @@ class PreprocessConfig:
 
 @dataclass(frozen=True)
 class DataConfig:
+    """数据阶段总配置：dataset + preprocess 两段。"""
+
     dataset: DatasetConfig
     preprocess: PreprocessConfig = field(
         default_factory=lambda: PreprocessConfig(Path("data/processed"))
@@ -39,9 +59,10 @@ class DataConfig:
 
 @dataclass(frozen=True)
 class WanVaeConfig:
-    """Configuration for the frozen Wan2.1 VAE adapter.
+    """frozen Wan2.1 VAE adapter 的配置。
 
     video: [B, 3, T, H, W] -> latent: [B, 16, (T-1)//4+1, H/8, W/8]
+    T 必须满足 T % 4 == 1，H、W 必须被 8 整除。
     """
 
     vae_checkpoint: Path
@@ -51,8 +72,10 @@ class WanVaeConfig:
     dtype: str = "bfloat16"
 
     def __post_init__(self) -> None:
+        # 校验 latent 通道数是正整数
         if self.z_dim <= 0:
             raise ValueError(f"z_dim must be positive, got {self.z_dim}")
+        # 校验精度名称合法
         if self.dtype not in _DTYPES:
             raise ValueError(
                 f"dtype must be one of float32/float16/bfloat16, got {self.dtype!r}"
@@ -61,7 +84,7 @@ class WanVaeConfig:
 
 @dataclass(frozen=True)
 class ClipTextConfig:
-    """Configuration for the frozen CLIP ViT-B/32 text tower.
+    """frozen CLIP ViT-B/32 文本塔的配置。
 
     prompts: [N] strings -> embeddings: [N, max_length, 512] + mask [N, max_length]
     """
@@ -72,8 +95,10 @@ class ClipTextConfig:
     dtype: str = "bfloat16"
 
     def __post_init__(self) -> None:
+        # 最大 token 长度必须为正
         if self.max_length <= 0:
             raise ValueError(f"max_length must be positive, got {self.max_length}")
+        # 校验精度名称合法
         if self.dtype not in _DTYPES:
             raise ValueError(
                 f"dtype must be one of float32/float16/bfloat16, got {self.dtype!r}"
@@ -82,7 +107,7 @@ class ClipTextConfig:
 
 @dataclass(frozen=True)
 class LatentCacheConfig:
-    """Offline latent + text cache configuration.
+    """离线 latent + text cache 的配置。
 
     video uint8 [N, 50, 120, 160, 3] -> latents fp16 [N, 16, 13, 15, 20]
     prompts [P] str -> text_embeds fp16 [P+1, 77, 512] + mask uint8 [P+1, 77]
@@ -98,26 +123,32 @@ class LatentCacheConfig:
     save_dtype: str = "float16"
 
     def __post_init__(self) -> None:
+        # Wan VAE 要求时间维 T = 4k + 1
         if self.encode_frames < 1 or self.encode_frames % 4 != 1:
             raise ValueError(
                 f"encode_frames must satisfy T % 4 == 1, got {self.encode_frames}"
             )
+        # batch size 必须为正
         if self.batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        # 缓存只支持 fp16 / fp32
         if self.save_dtype not in ("float16", "float32"):
             raise ValueError(
                 f"save_dtype must be float16 or float32, got {self.save_dtype!r}"
             )
+        # 至少要有一个 split
         if not self.splits:
             raise ValueError("splits must not be empty")
 
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """DiT model configuration.
+    """DiT 模型配置。
 
     latent: [B, in_channels, latent_frames, latent_height, latent_width]
         -> patchify -> tokens [B, N, dim]
+    对 Wan-VAE latent [B, 16, 13, 15, 20] 做 1×2×2 patch、H pad 15→16，
+    token 数为 13 × 8 × 10 = 1,040，patch 维度 16×2×2 = 64。
     """
 
     in_channels: int = 16
@@ -137,6 +168,7 @@ class ModelConfig:
     text_max_length: int = 77
 
     def __post_init__(self) -> None:
+        # 所有尺寸/数量字段必须为正整数
         for name in (
             "in_channels", "patch_size_t", "patch_size_h", "patch_size_w",
             "dim", "num_layers", "num_heads", "latent_frames",
@@ -144,23 +176,26 @@ class ModelConfig:
         ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+        # attention head 数必须整除隐藏维度
         if self.dim % self.num_heads != 0:
             raise ValueError(
                 f"dim ({self.dim}) must be divisible by num_heads ({self.num_heads})"
             )
+        # 不允许 pad 时，latent 各维必须能被对应 patch 整除
         if not self.pad_to_patch_multiple:
-            for dim, patch, name in (
+            checks: tuple[tuple[int, int, str], ...] = (
                 (self.latent_frames, self.patch_size_t, "latent_frames"),
                 (self.latent_height, self.patch_size_h, "latent_height"),
                 (self.latent_width, self.patch_size_w, "latent_width"),
-            ):
+            )
+            for dim, patch, name in checks:
                 if dim % patch != 0:
                     raise ValueError(f"{name} must be divisible by patch size")
 
 
 @dataclass(frozen=True)
 class TrainingConfig:
-    """DiT flow-matching training configuration."""
+    """DiT flow-matching 训练配置。"""
 
     run_name: str = "dit_flow"
     output_dir: Path = Path("outputs/dit_flow")
@@ -185,20 +220,25 @@ class TrainingConfig:
     resume_from: Path | None = None
 
     def __post_init__(self) -> None:
+        # 实验名不能为空
         if not self.run_name:
             raise ValueError("run_name must be non-empty")
+        # 步数/批大小/学习率必须为正
         if self.batch_size <= 0:
             raise ValueError("batch_size must be positive")
         if self.steps <= 0:
             raise ValueError("steps must be positive")
         if self.learning_rate <= 0:
             raise ValueError("learning_rate must be positive")
+        # prompt dropout 是概率，必须在 [0, 1]
         if not (0.0 <= self.prompt_dropout <= 1.0):
             raise ValueError("prompt_dropout must be in [0, 1]")
+        # 精度只接受 bf16/fp16/fp32
         if self.precision not in ("bf16", "fp16", "fp32"):
             raise ValueError(
                 f"precision must be bf16/fp16/fp32, got {self.precision!r}"
             )
+        # 学习率调度只接受 cosine/constant
         if self.lr_schedule not in ("cosine", "constant"):
             raise ValueError(
                 f"lr_schedule must be cosine/constant, got {self.lr_schedule!r}"

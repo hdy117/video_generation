@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from videogen.data.selection import ClipProbe, DurationSelector
+from vg.data.selection import ClipProbe, DurationSelector
 
 
 def probe(duration_s: float, split: str = "train", row: int = 0) -> ClipProbe:

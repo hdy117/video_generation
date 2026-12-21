@@ -1,4 +1,7 @@
-"""Load JSON configs, validated against the protobuf schema in proto/."""
+"""加载 JSON 配置：先经 proto schema 校验，再转成 frozen dataclass。
+
+流程：``JSON 文件 -> json_to_proto (protobuf 校验) -> dataclass``。
+"""
 
 from __future__ import annotations
 
@@ -6,13 +9,13 @@ from pathlib import Path
 
 from google.protobuf.message import Message
 
-from videogen.config_proto import (
+from vg.config_proto import (
     json_to_proto,
     proto_to_dict,
     proto_to_json,
     write_proto_json,
 )
-from videogen.config_types import (
+from vg.config_types import (
     ClipTextConfig,
     DataConfig,
     DatasetConfig,
@@ -22,7 +25,7 @@ from videogen.config_types import (
     TrainingConfig,
     WanVaeConfig,
 )
-from videogen.proto import videogen_config_pb2 as pb
+from vg.proto import vg_config_pb2 as pb
 
 __all__ = [
     "load_data_config",
@@ -39,22 +42,26 @@ __all__ = [
 
 
 def _require_str(message: Message, field: str, path: Path) -> str:
-    value = getattr(message, field)
+    """读取必填字符串字段；缺失或为空时抛 ValueError。"""
+    value: object = getattr(message, field)
     if not isinstance(value, str) or not value:
         raise ValueError(f"{path}: '{field}' must be a non-empty string")
     return value
 
 
 def _dtype_name(message: Message, field: str, path: Path) -> str:
+    """读取 proto DType 枚举字段并返回其 YAML/JSON 枚举名（如 'bfloat16'）。"""
     if not message.HasField(field):
         raise ValueError(f"{path}: '{field}' is required")
-    value = getattr(message, field)
+    value: int = getattr(message, field)
+    # 0 是 DTYPE_UNSPECIFIED，视为非法
     if value == 0:
         raise ValueError(f"{path}: '{field}' must be float32/float16/bfloat16")
     return pb.DType.Name(value)
 
 
 def _wan_vae(message: pb.WanVaeConfig, path: Path) -> WanVaeConfig:
+    """把 pb.WanVaeConfig 转成 dataclass；缺省字段使用默认值。"""
     return WanVaeConfig(
         vae_checkpoint=Path(_require_str(message, "vae_checkpoint", path)),
         vae_module_path=Path(_require_str(message, "vae_module_path", path)),
@@ -67,6 +74,7 @@ def _wan_vae(message: pb.WanVaeConfig, path: Path) -> WanVaeConfig:
 
 
 def _clip_text(message: pb.ClipTextConfig, path: Path) -> ClipTextConfig:
+    """把 pb.ClipTextConfig 转成 dataclass；缺省字段使用默认值。"""
     return ClipTextConfig(
         model_dir=Path(_require_str(message, "model_dir", path)),
         max_length=message.max_length if message.HasField("max_length") else 77,
@@ -78,13 +86,14 @@ def _clip_text(message: pb.ClipTextConfig, path: Path) -> ClipTextConfig:
 
 
 def load_data_config(path: Path) -> DataConfig:
-    """Parse the data JSON into dataclasses; reject missing sections early."""
-    message = json_to_proto(path, pb.DataConfig)
+    """解析 data 配置 JSON；缺少 dataset / preprocess 段时提前报错。"""
+    message: pb.DataConfig = json_to_proto(path, pb.DataConfig)
     if not message.HasField("dataset"):
         raise ValueError(f"{path}: missing 'dataset' section")
     if not message.HasField("preprocess"):
         raise ValueError(f"{path}: missing 'preprocess' section")
-    d, p = message.dataset, message.preprocess
+    d: pb.DatasetConfig = message.dataset
+    p: pb.PreprocessConfig = message.preprocess
     dataset = DatasetConfig(
         repo_id=_require_str(d, "repo_id", path),
         raw_dir=Path(_require_str(d, "raw_dir", path)),
@@ -112,23 +121,23 @@ def load_data_config(path: Path) -> DataConfig:
 
 
 def load_wan_vae_config(path: Path) -> WanVaeConfig:
-    """Parse the Wan2.1 VAE JSON into a dataclass; reject bad fields early."""
+    """解析 Wan2.1 VAE 配置 JSON 为 WanVaeConfig。"""
     return _wan_vae(json_to_proto(path, pb.WanVaeConfig), path)
 
 
 def load_clip_text_config(path: Path) -> ClipTextConfig:
-    """Parse the CLIP text JSON into a dataclass; reject bad fields early."""
+    """解析 CLIP 文本编码器配置 JSON 为 ClipTextConfig。"""
     return _clip_text(json_to_proto(path, pb.ClipTextConfig), path)
 
 
 def load_latent_cache_config(path: Path) -> LatentCacheConfig:
-    """Parse the latent cache JSON with nested vae/text sections."""
-    message = json_to_proto(path, pb.LatentCacheConfig)
+    """解析 latent cache 配置 JSON（含嵌套 vae / text 段）。"""
+    message: pb.LatentCacheConfig = json_to_proto(path, pb.LatentCacheConfig)
     if not message.HasField("vae"):
         raise ValueError(f"{path}: missing 'vae' section")
     if not message.HasField("text"):
         raise ValueError(f"{path}: missing 'text' section")
-    save_dtype = (
+    save_dtype: str = (
         _dtype_name(message, "save_dtype", path)
         if message.HasField("save_dtype")
         else "float16"
@@ -148,27 +157,29 @@ def load_latent_cache_config(path: Path) -> LatentCacheConfig:
 
 
 def load_model_config(path: Path) -> ModelConfig:
-    """Parse the DiT model JSON into a ModelConfig."""
-    message = json_to_proto(path, pb.ModelConfig)
-    defaults = ModelConfig()
-    fields = (
+    """解析 DiT 模型配置 JSON 为 ModelConfig（未填字段取 dataclass 默认值）。"""
+    message: pb.ModelConfig = json_to_proto(path, pb.ModelConfig)
+    defaults: ModelConfig = ModelConfig()
+    # protobuf 的 optional 字段：HasField 判断是否显式设置了值
+    fields: tuple[str, ...] = (
         "in_channels", "patch_size_t", "patch_size_h", "patch_size_w",
         "dim", "num_layers", "num_heads", "mlp_ratio", "dropout",
         "latent_frames", "latent_height", "latent_width",
         "pad_to_patch_multiple", "text_dim", "text_max_length",
     )
-    kwargs = {
+    kwargs: dict[str, object] = {
         name: getattr(message, name) if message.HasField(name) else getattr(defaults, name)
         for name in fields
     }
-    return ModelConfig(**kwargs)
+    return ModelConfig(**kwargs)  # type: ignore[arg-type]
 
 
 def load_training_config(path: Path) -> TrainingConfig:
-    """Parse the DiT training JSON into a TrainingConfig."""
-    message = json_to_proto(path, pb.TrainingConfig)
-    defaults = TrainingConfig()
-    scalar_fields = (
+    """解析 DiT 训练配置 JSON 为 TrainingConfig（未填字段取默认值）。"""
+    message: pb.TrainingConfig = json_to_proto(path, pb.TrainingConfig)
+    defaults: TrainingConfig = TrainingConfig()
+    # 标量字段名列表：显式设置则取 JSON 值，否则取默认值
+    scalar_fields: tuple[str, ...] = (
         "run_name", "seed", "batch_size", "steps", "learning_rate",
         "beta1", "beta2", "weight_decay", "warmup_steps",
         "grad_clip", "ema_decay", "checkpoint_every", "sample_every",
@@ -178,11 +189,13 @@ def load_training_config(path: Path) -> TrainingConfig:
         name: getattr(message, name) if message.HasField(name) else getattr(defaults, name)
         for name in scalar_fields
     }
+    # 路径字段：proto 中是 string，转成 Path
     for path_field in ("output_dir", "data_dir", "model_config", "resume_from"):
         if message.HasField(path_field):
             kwargs[path_field] = Path(getattr(message, path_field))
         else:
             kwargs[path_field] = getattr(defaults, path_field)
+    # 枚举字段：转回枚举名字符串（如 'cosine'）
     if message.HasField("lr_schedule"):
         kwargs["lr_schedule"] = pb.LRSchedule.Name(message.lr_schedule)
     else:

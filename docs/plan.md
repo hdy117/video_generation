@@ -26,21 +26,22 @@
 
 ## 2. 任务清单
 
-### Phase 0 — 脚手架（M0）
+### Phase 0 — 脚手架（M0，部分完成）
 
-- [ ] 创建 `.gitignore`（`data/`、`outputs/`、`*.ckpt`、`*.npy`）
+- [x] 创建 `.gitignore`（`data/`、`outputs/`、`ckpt/`、`*.ckpt`、`*.npy`）
 - [ ] `README.md` 骨架：安装、数据、训练、采样命令
-- [ ] `requirements.txt` 或 `pyproject.toml`：`pyarrow`、`av`、`tensorboard`、`protobuf`、`datasets`（可选）
-- [ ] `configs/` 配置（JSON，schema 见 `proto/videogen_config.proto`）
-- [ ] `videogen/interfaces/`：只放 Protocol / ABC
+- [x] `pyproject.toml`（`name = "vg"`，`packages.find include = ["vg*"]`，`pytest pythonpath = ["."]`）：`torch`、`numpy`、`pyarrow`、`av`、`modelscope`、`matplotlib`、`Pillow`、`protobuf`
+- [x] `configs/` 配置（JSON，schema 见 `proto/vg_config.proto`；由 `scripts/gen_configs.py` 从 proto builder 生成）
+- [x] `vg/proto/`：由 `scripts/gen_proto.py` 生成 `vg_config_pb2.{py,pyi}`；`vg/config.py` + `config_types.py` + `config_proto.py`
+- [ ] `vg/interfaces/`：只放 Protocol / ABC
   - [ ] `data.py`：`ClipDataset`、`LatentDataset`
   - [ ] `logger.py`：`MetricsLogger`
   - [ ] `checkpoint.py`：`CheckpointStore`
   - [ ] `sampler.py`：`Sampler`
   - [ ] `text_encoder.py`：`TextEncoder`
-- [ ] `videogen/config.py`：所有 config 用 dataclass
-- [ ] `videogen/factory.py`：`build_*` 函数，根据 config 的 `type` 返回实现
-- [ ] `videogen/` 其余包骨架：`models/`、`data/`、`training/`、`sampling/`、`utils/`
+- [x] `vg/config.py`：JSON -> proto 校验 -> frozen dataclass
+- [x] `vg/factory.py`：`build_wan_vae`、`build_clip_text_encoder`、`build_latent_cache_pipeline`、`build_data_preprocessor` 等
+- [ ] `vg/` 其余包骨架：`interfaces/`、`training/`、`sampling/`（`models/`、`data/`、`utils/` 已有实现）
 - [ ] `utils/seed.py`、`utils/logging.py`、`utils/checkpoint.py`
 - [ ] `scripts/bench.py`：对 VAE/DiT 测 batch size → peak VRAM、step time
 - [ ] `tests/test_shapes.py` 骨架；`tests/fakes.py`（fake logger / fake checkpoint）
@@ -50,8 +51,8 @@
 
 - [x] `scripts/download_dataset.py`：`modelscope.snapshot_download` 或逐 shard 下载，支持断点续传
 - [x] 用 `pyarrow` 检查 parquet schema：`video` 字段是 `struct<bytes,path>` 还是 binary
-- [x] `videogen/data/preprocess.py`：解码 → 10 Hz 重采样 → 160×120 resize → 50 帧窗口；短于 5s 丢弃，不 pad
-- [x] `videogen/data/captions.py`：51 类 canonical English descriptions + 5–8 templates
+- [x] `vg/data/preprocess.py`：解码 → 10 Hz 重采样 → 160×120 resize → 50 帧窗口；短于 5s 丢弃，不 pad
+- [x] `vg/data/captions.py`：51 类 canonical English descriptions + 5–8 templates
 - [x] `scripts/preprocess.py`：写 `train.npy`、`test.npy`、`labels.npy`、`meta.json`
 - [x] 数据统计：时长分布、≥5s 数量、类别直方图、解码失败数
 - [x] 可视化：随机 8 个 clip 的 50 帧网格
@@ -59,18 +60,18 @@
 
 ### Phase 2 — VAE（M2）✅（frozen Wan2.1 VAE）
 
-- [x] `videogen/models/wan_vae.py`：`WanVaeAdapter`（`importlib` 加载 `vae/wan2.1/wan/modules/vae.py`，不改源码；冻结参数；`encode`/`decode` 带 shape 校验：`T % 4 == 1`、`H/W % 8 == 0`）
-- [x] `videogen/config.py`：`WanVaeConfig`、`ClipTextConfig`；`configs/wan_vae.json`
-- [x] `videogen/factory.py`：`build_wan_vae`、`build_clip_text_encoder`
+- [x] `vg/models/wan_vae.py`：`WanVaeAdapter`（`importlib` 加载 `vae/wan2.1/wan/modules/vae.py`，不改源码；冻结参数；`encode`/`decode` 带 shape 校验：`T % 4 == 1`、`H/W % 8 == 0`）
+- [x] `vg/config.py`：`WanVaeConfig`、`ClipTextConfig`；`configs/wan_vae.json`
+- [x] `vg/factory.py`：`build_wan_vae`、`build_clip_text_encoder`
 - [x] tests：`tests/test_wan_vae.py`（tiny WanVAE_ + 真实权重 round-trip；T=50 被拒绝）；`tests/test_clip_text_encoder.py`
 - [x] recon 检查：真实 clip 160×120/49 帧 encode→decode PSNR 34.9 dB；peak VRAM 0.92 GB；bf16 encode 0.18 s / decode 0.26 s
-- [x] `videogen/models/clip_text_encoder.py`：frozen CLIP ViT-B/32 text tower（63M，冻结），输出 `[N,77,512]` + mask；模型 `ckpt/clip-vit-base-patch32`（ModelScope `openai-mirror/clip-vit-base-patch32`）
+- [x] `vg/models/clip_text_encoder.py`：frozen CLIP ViT-B/32 text tower（63M，冻结），输出 `[N,77,512]` + mask；模型 `ckpt/clip-vit-base-patch32`（ModelScope `openai-mirror/clip-vit-base-patch32`）
 
 ### Phase 3 — Latent & Text cache（M3）✅
 
-- [x] `videogen/utils/memmap_writer.py`：`MemmapArrayWriter`（通用 dtype，tmp + compact）
-- [x] `videogen/utils/dtypes.py`：`resolve_dtype`
-- [x] `videogen/data/latent_cache.py`：`LatentCachePipeline`；视频 50 帧裁 49 帧 → Wan2.1 VAE encode → fp16 `[N,16,13,15,20]`；text 357 prompts + 空串 → `[358,77,512]` fp16 + mask + `text_index.json`；`cache_meta.json` 含 per-channel mean/std
+- [x] `vg/utils/memmap_writer.py`：`MemmapArrayWriter`（通用 dtype，tmp + compact）
+- [x] `vg/utils/dtypes.py`：`resolve_dtype`
+- [x] `vg/data/latent_cache.py`：`LatentCachePipeline`；视频 50 帧裁 49 帧 → Wan2.1 VAE encode → fp16 `[N,16,13,15,20]`；text 357 prompts + 空串 → `[358,77,512]` fp16 + mask + `text_index.json`；`cache_meta.json` 含 per-channel mean/std
 - [x] `configs/latent_cache.json`：`encode_frames: 49`、`batch_size: 8`、`save_dtype: float16`、嵌套 `vae`/`text` 段
 - [x] `scripts/cache_latents.py`：只做 parse → build → run
 - [x] 全量运行（~32 分钟，4,497 clips）：`data/latents/ucf101_51va/`，详见 `docs/02-latent-cache.md`
@@ -78,11 +79,11 @@
 
 ### Phase 4 — DiT overfit（M4，待做）
 
-- [ ] `videogen/models/flow.py`：插值、velocity target、Euler sampler
-- [ ] `videogen/data/dataset.py`：读 `data/latents/ucf101_51va/` memmap（latent + labels + text index）
-- [ ] `videogen/models/dit.py`：patchify、AdaLN、self-attn、cross-attn、unpatchify（输入 latent `[B,16,13,15,20]` → patch 1×2×2，H pad 15→16 → 1,040 tokens，patch dim 64）
+- [ ] `vg/models/flow.py`：插值、velocity target、Euler sampler
+- [ ] `vg/data/dataset.py`：读 `data/latents/ucf101_51va/` memmap（latent + labels + text index）
+- [ ] `vg/models/dit.py`：patchify、AdaLN、self-attn、cross-attn、unpatchify（输入 latent `[B,16,13,15,20]` → patch 1×2×2，H pad 15→16 → 1,040 tokens，patch dim 64）
 - [ ] tests：patchify/unpatchify round-trip；`t=0/1` 边界；Euler shape
-- [ ] `videogen/training/dit_trainer.py`：flow loss、EMA、checkpoint/resume
+- [ ] `vg/training/dit_trainer.py`：flow loss、EMA、checkpoint/resume
 - [ ] `scripts/train_dit.py`：先在 8 个 clip 上 overfit 2k steps
 - [ ] Gate：loss 明显下降；采样能重建这 8 个 clip 的大致运动
 
@@ -91,7 +92,7 @@
 - [ ] 全量训练 60k–120k steps：batch 16、lr 3e-4、cosine、EMA 0.9999
 - [ ] 每 5k steps 用固定 prompt 采样 4 个视频
 - [ ] checkpoint/resume；metrics.csv
-- [ ] `videogen/sampling/euler.py` + `cfg.py`；`scripts/sample.py`
+- [ ] `vg/sampling/euler.py` + `cfg.py`；`scripts/sample.py`
 - [ ] Gate：每类 canonical prompt 至少一个动作可辨认的样本
 
 ### Phase 6 — 评估与文档（M6）

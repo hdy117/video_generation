@@ -7,15 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from videogen.config_proto import (
+from vg.config_proto import (
     json_to_proto,
     proto_to_dict,
     proto_to_json,
     write_proto_json,
 )
-from videogen.proto import videogen_config_pb2 as pb
+from vg.proto import vg_config_pb2 as pb
 
-REPO_CONFIGS = (
+REPO_CONFIGS: tuple[tuple[Path, type], ...] = (
     (Path("configs/data_ucf101_51va.json"), pb.DataConfig),
     (Path("configs/wan_vae.json"), pb.WanVaeConfig),
     (Path("configs/latent_cache.json"), pb.LatentCacheConfig),

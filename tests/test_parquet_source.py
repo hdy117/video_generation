@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from videogen.data.parquet_source import ParquetVideoSource, discover_split_files
+from vg.data.parquet_source import ParquetVideoSource, discover_split_files
 
 
 def write_parquet(

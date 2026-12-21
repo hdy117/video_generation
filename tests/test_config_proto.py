@@ -7,15 +7,15 @@ from pathlib import Path
 import pytest
 import json
 
-from videogen.config import (
+from vg.config import (
     load_data_config,
     load_latent_cache_config,
     load_model_config,
     load_training_config,
     load_wan_vae_config,
 )
-from videogen.config_types import ModelConfig, TrainingConfig
-from videogen.proto import videogen_config_pb2 as pb
+from vg.config_types import ModelConfig, TrainingConfig
+from vg.proto import vg_config_pb2 as pb
 
 
 def test_load_model_config_from_repo_json() -> None:

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 import json
 
-from videogen.config import DataConfig, DatasetConfig, PreprocessConfig, load_data_config
-from videogen.data.download import DatasetDownloader
+from vg.config import DataConfig, DatasetConfig, PreprocessConfig, load_data_config
+from vg.data.download import DatasetDownloader
 
 
 def test_load_data_config_builds_dataclasses(tmp_path: Path) -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Export per-clip .npy + .mp4 pairs from already preprocessed arrays."""
+"""从已预处理的数组重新导出逐 clip 的 .npy + .mp4 + .txt。"""
 
 from __future__ import annotations
 
@@ -7,28 +7,31 @@ import argparse
 import json
 from pathlib import Path
 
-from videogen.config import load_data_config
-from videogen.factory import build_clip_exporter
+from vg.config import load_data_config
+from vg.factory import build_clip_exporter
 
-DEFAULT_CONFIG = Path("configs/data_ucf101_51va.json")
+# 默认配置（JSON，由 proto schema 约束）
+DEFAULT_CONFIG: Path = Path("configs/data_ucf101_51va.json")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    """解析命令行参数（仅 --config）。"""
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     return parser.parse_args()
 
 
 def main() -> None:
-    args = parse_args()
+    """导出 clips/{split}/ 并更新 meta.json 的 clip_files 字段。"""
+    args: argparse.Namespace = parse_args()
     config = load_data_config(args.config)
-    output_dir = config.preprocess.output_dir
-    meta_path = output_dir / "meta.json"
+    output_dir: Path = config.preprocess.output_dir
+    meta_path: Path = output_dir / "meta.json"
     if not meta_path.exists():
         raise SystemExit(f"{meta_path} not found; run scripts/preprocess.py first")
 
-    meta = json.loads(meta_path.read_text())
-    class_names = meta["class_names"]
+    meta: dict = json.loads(meta_path.read_text())
+    class_names: list[str] = meta["class_names"]
     exporter = build_clip_exporter(config)
     counts: dict[str, int] = {}
     for split in ("train", "test"):

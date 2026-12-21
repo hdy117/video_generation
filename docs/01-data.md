@@ -2,7 +2,7 @@
 
 > 基于 `data/processed/ucf101_51va/meta.json`（生成时间 2026-12-05T16:34:35Z）与重新抽检 `train.npy` / `test.npy` / `captions.json` / `clips/` 得到。
 > 数据规格以 `configs/data_ucf101_51va.json` 为准：**160×120，10 Hz，50 帧（5 秒），uint8，T-H-W-C**。
-> 当前只有数据阶段已实现；`models/`、`training/`、`sampling/` 尚未开始。
+> 当前状态：数据预处理、frozen Wan2.1 VAE / CLIP 文本编码器、离线 latent/text cache 已实现；DiT 训练尚未开始。相关产物见 `docs/02-latent-cache.md`。
 
 ## 1. 数据来源
 
@@ -12,7 +12,7 @@
 | 原始位置 | `data/raw/ucf101_51va/`（5.1 GB，10 个 parquet shard，共 6,837 行） |
 | 原始字段 | `video`（bytes / HF Video struct）、`audio`、`label`（51 类 class label） |
 | 源视频 | UCF101 子集，统一 320×240；容器时长 1.2–71.0 s |
-| 类别数 | 51（`CLASS_NAMES`，定义见 `videogen/data/captions.py`） |
+| 类别数 | 51（`CLASS_NAMES`，定义见 `vg/data/captions.py`） |
 | 许可 | 仅研究/学习用途，**不得再分发原始视频**；`data/` 已加入 `.gitignore` |
 
 原始 shard 组成（`meta.json` 的 `dataset` / `splits`）：

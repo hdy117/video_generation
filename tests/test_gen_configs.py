@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from videogen.config_proto import json_to_proto, proto_to_json
-from videogen.proto import videogen_config_pb2 as pb
+from vg.config_proto import json_to_proto, proto_to_json
+from vg.proto import vg_config_pb2 as pb
 from scripts.gen_configs import CONFIG_BUILDERS, write_configs
 
-EXPECTED_TYPES = {
+EXPECTED_TYPES: dict[str, type] = {
     "data_ucf101_51va": pb.DataConfig,
     "wan_vae": pb.WanVaeConfig,
     "latent_cache": pb.LatentCacheConfig,

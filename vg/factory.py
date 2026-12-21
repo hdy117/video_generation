@@ -1,37 +1,37 @@
-"""Build concrete components from typed configuration."""
+"""根据类型化配置（dataclass）构造具体组件（统一入口）。"""
 
 from __future__ import annotations
 
-from videogen.config import (
+from vg.config import (
     ClipTextConfig,
     DataConfig,
     DatasetConfig,
     LatentCacheConfig,
     WanVaeConfig,
 )
-from videogen.data.captions import CaptionBank
-from videogen.data.download import DatasetDownloader
-from videogen.data.exporter import ClipFileExporter
-from videogen.data.frame_sampling import TemporalSampler
-from videogen.data.frame_transform import FrameResizer
-from videogen.data.latent_cache import LatentCachePipeline
-from videogen.data.pipeline import PreprocessPipeline
-from videogen.data.preprocess import ClipPreprocessor
-from videogen.data.report import MetaWriter
-from videogen.data.scanner import DatasetScanner
-from videogen.data.selection import DurationSelector
-from videogen.models.clip_text_encoder import ClipTextEncoder
-from videogen.models.wan_vae import (
+from vg.data.captions import CaptionBank
+from vg.data.download import DatasetDownloader
+from vg.data.exporter import ClipFileExporter
+from vg.data.frame_sampling import TemporalSampler
+from vg.data.frame_transform import FrameResizer
+from vg.data.latent_cache import LatentCachePipeline
+from vg.data.pipeline import PreprocessPipeline
+from vg.data.preprocess import ClipPreprocessor
+from vg.data.report import MetaWriter
+from vg.data.scanner import DatasetScanner
+from vg.data.selection import DurationSelector
+from vg.models.clip_text_encoder import ClipTextEncoder
+from vg.models.wan_vae import (
     WanVaeAdapter,
     load_wan_vae_module,
     resolve_dtype,
 )
-from videogen.utils.preview import DataPreviewWriter
-from videogen.utils.video_io import AvVideoReader
+from vg.utils.preview import DataPreviewWriter
+from vg.utils.video_io import AvVideoReader
 
 
 def build_downloader(config: DatasetConfig) -> DatasetDownloader:
-    """Construct a ModelScope dataset downloader."""
+    """构造 ModelScope 数据集下载器。"""
     return DatasetDownloader(
         repo_id=config.repo_id,
         local_dir=config.raw_dir,
@@ -40,7 +40,11 @@ def build_downloader(config: DatasetConfig) -> DatasetDownloader:
 
 
 def build_wan_vae(config: WanVaeConfig) -> WanVaeAdapter:
-    """Construct the frozen Wan2.1 VAE adapter from Wan's own checkpoint."""
+    """从 Wan 官方权重构造 frozen Wan2.1 VAE adapter。
+
+    步骤：按路径加载 wan/modules/vae.py（不改源码）→ 实例化官方 WanVAE 包装类
+    → 把内部 model 与 mean/std scale 交给 WanVaeAdapter。
+    """
     module = load_wan_vae_module(config.vae_module_path)
     dtype = resolve_dtype(config.dtype)
     wrapper = module.WanVAE(
@@ -59,7 +63,7 @@ def build_wan_vae(config: WanVaeConfig) -> WanVaeAdapter:
 
 
 def build_clip_text_encoder(config: ClipTextConfig) -> ClipTextEncoder:
-    """Construct the frozen CLIP text tower from its config."""
+    """构造 frozen CLIP 文本编码器。"""
     return ClipTextEncoder(
         config.model_dir,
         device=config.device,
@@ -71,7 +75,7 @@ def build_clip_text_encoder(config: ClipTextConfig) -> ClipTextEncoder:
 def build_latent_cache_pipeline(
     config: LatentCacheConfig,
 ) -> LatentCachePipeline:
-    """Wire the offline latent + text cache pipeline from its config."""
+    """装配离线 latent + text cache 流水线。"""
     return LatentCachePipeline(
         config=config,
         vae=build_wan_vae(config.vae),
@@ -80,7 +84,7 @@ def build_latent_cache_pipeline(
 
 
 def build_clip_exporter(config: DataConfig) -> ClipFileExporter:
-    """Construct the per-clip .npy + .mp4 + .txt exporter."""
+    """构造逐 clip 的 .npy + .mp4 + .txt 导出器。"""
     return ClipFileExporter(
         target_fps=config.preprocess.target_fps,
         caption_bank=CaptionBank(),
@@ -88,9 +92,10 @@ def build_clip_exporter(config: DataConfig) -> ClipFileExporter:
 
 
 def build_data_preprocessor(config: DataConfig) -> PreprocessPipeline:
-    """Wire the preprocessing pipeline from the JSON-backed config."""
+    """根据 JSON 配置装配两遍扫描的预处理流水线。"""
     preprocess = config.preprocess
     captions = CaptionBank()
+    # 单条 clip 构造器：时间采样 + resize
     builder = ClipPreprocessor(
         sampler=TemporalSampler(
             num_frames=preprocess.num_frames,
@@ -101,6 +106,7 @@ def build_data_preprocessor(config: DataConfig) -> PreprocessPipeline:
             height=preprocess.frame_height,
         ),
     )
+    # 时长过滤：只保留 >= prefer_min_duration_s 的 clip
     selector = DurationSelector(
         min_duration_s=preprocess.prefer_min_duration_s,
     )

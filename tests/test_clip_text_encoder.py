@@ -12,14 +12,14 @@ from transformers import CLIPTextConfig as HFClipTextConfig
 from transformers import CLIPTextModel, CLIPTokenizer
 from transformers import logging as hf_logging
 
-from videogen.config import ClipTextConfig, load_clip_text_config
-from videogen.factory import build_clip_text_encoder
-from videogen.models.clip_text_encoder import ClipTextEncoder, EncodedText
+from vg.config import ClipTextConfig, load_clip_text_config
+from vg.factory import build_clip_text_encoder
+from vg.models.clip_text_encoder import ClipTextEncoder, EncodedText
 
 hf_logging.set_verbosity_error()
 
-MAX_LENGTH = 16
-HIDDEN_DIM = 16
+MAX_LENGTH: int = 16
+HIDDEN_DIM: int = 16
 
 
 @pytest.fixture(scope="module")

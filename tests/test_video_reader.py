@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from videogen.utils.video_io import AvVideoReader
+from vg.utils.video_io import AvVideoReader
 
 
-def test_read_decodes_all_frames(video_bytes_factory) -> None:
+def test_read_decodes_all_frames(video_bytes_factory: Callable[..., bytes]) -> None:
     data = video_bytes_factory(num_frames=25, fps=25.0)
 
     decoded = AvVideoReader().read(data)
@@ -18,7 +18,7 @@ def test_read_decodes_all_frames(video_bytes_factory) -> None:
     assert decoded.fps == pytest.approx(25.0)
 
 
-def test_probe_reads_duration_fps_and_size(video_bytes_factory) -> None:
+def test_probe_reads_duration_fps_and_size(video_bytes_factory: Callable[..., bytes]) -> None:
     data = video_bytes_factory(num_frames=25, fps=25.0)
 
     info = AvVideoReader().probe(data)

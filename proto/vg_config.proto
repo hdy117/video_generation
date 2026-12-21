@@ -1,9 +1,9 @@
-// Schema for all videogen configs (data, latent cache, model, training).
+// Schema for all vg configs (data, latent cache, model, training).
 // Stubs:    PYTHONPATH=. python scripts/gen_proto.py
 // JSONs:    PYTHONPATH=. python scripts/gen_configs.py
 syntax = "proto3";
 
-package videogen.config.v1;
+package vg.config.v1;
 
 // ---------------------------------------------------------------------------
 // Shared

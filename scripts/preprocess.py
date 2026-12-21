@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Preprocess UCF101-51VA into 128x128 / 10 Hz / 50-frame .npy arrays."""
+"""把 UCF101-51VA 预处理成 160x120 / 10 Hz / 50 帧的 .npy 数组。"""
 
 from __future__ import annotations
 
@@ -8,20 +8,23 @@ from pathlib import Path
 
 import numpy as np
 
-from videogen.config import load_data_config
-from videogen.factory import build_data_preprocessor
+from vg.config import load_data_config
+from vg.factory import build_data_preprocessor
 
-DEFAULT_CONFIG = Path("configs/data_ucf101_51va.json")
+# 默认配置（JSON，由 proto schema 约束）
+DEFAULT_CONFIG: Path = Path("configs/data_ucf101_51va.json")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    """解析命令行参数（仅 --config）。"""
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     return parser.parse_args()
 
 
 def main() -> None:
-    args = parse_args()
+    """运行两遍预处理并打印每个 split 的统计。"""
+    args: argparse.Namespace = parse_args()
     config = load_data_config(args.config)
 
     report = build_data_preprocessor(config).run()

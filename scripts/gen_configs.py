@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Generate every JSON config under configs/ directly from proto messages.
+"""直接由 protobuf 消息（proto/vg_config.proto）生成 configs/ 下的全部 JSON 配置。
 
-Usage:
+不要手改 configs/*.json：改这里（或改 .proto 后跑 scripts/gen_proto.py），再执行:
+
     PYTHONPATH=. python scripts/gen_configs.py
 """
 
@@ -12,15 +13,17 @@ from typing import Callable
 
 from google.protobuf.message import Message
 
-from videogen.config_proto import write_proto_json
-from videogen.proto import videogen_config_pb2 as pb
+from vg.config_proto import write_proto_json
+from vg.proto import vg_config_pb2 as pb
 
-ROOT = Path(__file__).resolve().parents[1]
-CONFIGS_DIR = ROOT / "configs"
+# 仓库根与 configs 目录（测试可 monkeypatch CONFIGS_DIR）
+ROOT: Path = Path(__file__).resolve().parents[1]
+CONFIGS_DIR: Path = ROOT / "configs"
 
 
 def _data_ucf101_51va() -> pb.DataConfig:
-    message = pb.DataConfig()
+    """数据下载与预处理配置（dataset + preprocess 两段）。"""
+    message: pb.DataConfig = pb.DataConfig()
     message.dataset.repo_id = "MTEB/UCF101-51VA"
     message.dataset.raw_dir = "data/raw/ucf101_51va"
     message.dataset.allow_patterns.append("data/*.parquet")
@@ -38,7 +41,8 @@ def _data_ucf101_51va() -> pb.DataConfig:
 
 
 def _wan_vae() -> pb.WanVaeConfig:
-    message = pb.WanVaeConfig()
+    """frozen Wan2.1 VAE adapter 配置（Wan-VAE: 4×8×8，16 通道）。"""
+    message: pb.WanVaeConfig = pb.WanVaeConfig()
     message.vae_checkpoint = "vae/wan2.1/ckpt/Wan2.1_VAE.pth"
     message.vae_module_path = "vae/wan2.1/wan/modules/vae.py"
     message.z_dim = 16
@@ -48,20 +52,22 @@ def _wan_vae() -> pb.WanVaeConfig:
 
 
 def _latent_cache() -> pb.LatentCacheConfig:
-    message = pb.LatentCacheConfig()
+    """离线 latent + 文本 embedding 缓存配置（encode_frames=49 满足 T=4k+1）。"""
+    message: pb.LatentCacheConfig = pb.LatentCacheConfig()
     message.source_dir = "data/processed/ucf101_51va"
     message.output_dir = "data/latents/ucf101_51va"
     message.splits.extend(["train", "test"])
     message.encode_frames = 49
     message.batch_size = 8
     message.save_dtype = pb.float16
-    vae = message.vae
+    # 嵌套的 vae / text 子配置
+    vae: pb.WanVaeConfig = message.vae
     vae.vae_checkpoint = "vae/wan2.1/ckpt/Wan2.1_VAE.pth"
     vae.vae_module_path = "vae/wan2.1/wan/modules/vae.py"
     vae.z_dim = 16
     vae.device = "cuda"
     vae.dtype = pb.bfloat16
-    text = message.text
+    text: pb.ClipTextConfig = message.text
     text.model_dir = "ckpt/clip-vit-base-patch32"
     text.max_length = 77
     text.device = "cuda"
@@ -70,7 +76,8 @@ def _latent_cache() -> pb.LatentCacheConfig:
 
 
 def _model_dit() -> pb.ModelConfig:
-    message = pb.ModelConfig()
+    """DiT 模型配置：latent [16,13,15,20] -> 1×2×2 patch -> 1,040 tokens。"""
+    message: pb.ModelConfig = pb.ModelConfig()
     message.in_channels = 16
     message.patch_size_t = 1
     message.patch_size_h = 2
@@ -90,7 +97,8 @@ def _model_dit() -> pb.ModelConfig:
 
 
 def _train_dit() -> pb.TrainingConfig:
-    message = pb.TrainingConfig()
+    """DiT flow-matching 训练配置（AdamW / cosine / bf16 / EMA）。"""
+    message: pb.TrainingConfig = pb.TrainingConfig()
     message.run_name = "dit_flow"
     message.output_dir = "outputs/dit_flow"
     message.data_dir = "data/latents/ucf101_51va"
@@ -114,6 +122,7 @@ def _train_dit() -> pb.TrainingConfig:
     return message
 
 
+# 配置名（即 configs/{name}.json）-> proto 消息构造器
 CONFIG_BUILDERS: dict[str, Callable[[], Message]] = {
     "data_ucf101_51va": _data_ucf101_51va,
     "wan_vae": _wan_vae,
@@ -132,6 +141,7 @@ def write_configs(directory: Path | None = None) -> None:
 
 
 def main() -> None:
+    """写出全部配置并打印数量。"""
     write_configs()
     print(f"wrote {len(CONFIG_BUILDERS)} configs to {CONFIGS_DIR}")
 

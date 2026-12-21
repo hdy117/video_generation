@@ -1,4 +1,4 @@
-"""Incremental .npy writer backed by a memmap for arbitrary float/uint dtypes."""
+"""任意 float/uint dtype 的增量 .npy memmap 写入器。"""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ import numpy as np
 
 
 class MemmapArrayWriter:
-    """Write fixed-shape items sequentially, then compact to the count written.
+    """顺序写入固定 shape 的 item，finalize 时压缩到实际写入数量。
 
-    Why not MemmapClipWriter: it is hardcoded to uint8 clips; caches store fp16
-    latents and fp16 text embeddings, so this generalizes over any dtype.
+    为什么不用 MemmapClipWriter：后者写死 uint8 clip；cache 需要存 fp16 latent
+    / fp16 text embedding，所以这里泛化到任意 dtype。
     """
 
     _COPY_CHUNK = 64
@@ -26,15 +26,18 @@ class MemmapArrayWriter:
     ) -> None:
         if capacity < 0:
             raise ValueError("capacity must be non-negative")
-        self._path = Path(path)
-        self._capacity = int(capacity)
-        self._item_shape = tuple(int(dim) for dim in item_shape)
-        self._dtype = np.dtype(dtype)
-        self._tmp_path = self._path.with_name(f"{self._path.stem}.tmp.npy")
+        self._path: Path = Path(path)
+        self._capacity: int = int(capacity)
+        self._item_shape: tuple[int, ...] = tuple(
+            int(dim) for dim in item_shape
+        )
+        self._dtype: np.dtype = np.dtype(dtype)
+        self._tmp_path: Path = self._path.with_name(f"{self._path.stem}.tmp.npy")
         self._array: np.memmap | None = None
-        self._count = 0
+        self._count: int = 0
 
     def open(self) -> "MemmapArrayWriter":
+        """创建临时 memmap（容量 capacity），返回自身。"""
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if self._tmp_path.exists():
             self._tmp_path.unlink()
@@ -48,6 +51,7 @@ class MemmapArrayWriter:
         return self
 
     def append(self, item: np.ndarray) -> int:
+        """追加一条 item，返回已写入数量；shape/dtype/容量不符时抛错。"""
         if self._array is None:
             raise RuntimeError("writer is not open")
         if tuple(item.shape) != self._item_shape:
@@ -63,6 +67,7 @@ class MemmapArrayWriter:
         return self._count
 
     def finalize(self) -> int:
+        """flush 并关闭 memmap；容量未写满时 compact 后原子替换目标文件。"""
         if self._array is None:
             raise RuntimeError("writer is not open")
         self._array.flush()
@@ -73,8 +78,8 @@ class MemmapArrayWriter:
             os.replace(self._tmp_path, self._path)
             return self._count
 
-        source = np.load(self._tmp_path, mmap_mode="r")
-        output = np.lib.format.open_memmap(
+        source: np.ndarray = np.load(self._tmp_path, mmap_mode="r")
+        output: np.memmap = np.lib.format.open_memmap(
             self._path,
             mode="w+",
             dtype=self._dtype,

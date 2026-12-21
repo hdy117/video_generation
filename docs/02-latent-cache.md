@@ -38,7 +38,7 @@
   Dataset 只读 memmap：latent [B,16,13,15,20] + text [B,77,512] (+mask)
 ```
 
-## 2. Wan2.1 VAE 适配（`videogen/models/wan_vae.py`）
+## 2. Wan2.1 VAE 适配（`vg/models/wan_vae.py`）
 
 - **不改 `vae/wan2.1/`**：`load_wan_vae_module` 用 `importlib.util.spec_from_file_location` 按路径加载 `vae/wan2.1/wan/modules/vae.py` 单文件，不触发 `wan/__init__.py` 的 t5/clip 重型导入。
 - **权重**：`vae/wan2.1/ckpt/Wan2.1_VAE.pth`（126.9M 参数），参数冻结（`eval()`, `requires_grad_(False)`），bf16 autocast（权重保持 fp32，与 Wan 官方 `WanVAE` 行为一致）。
@@ -53,7 +53,7 @@
 - 实测（160×120、49 帧、RTX 5080 Laptop）：latent `[1, 16, 13, 15, 20]`，encode+decode PSNR ≈ 34.9 dB，peak VRAM ≈ 0.92 GB；bf16 单条 encode ≈ 0.18 s / decode ≈ 0.26 s；batch 8 encode ≈ 0.465 s/clip（peak 2.92 GB），batch 16 ≈ 0.438 s/clip（peak 5.30 GB）。
 - 480p×81 帧仅作对照：encode 9.7 s / 7.2 GB，decode 16.6 s / 8.7 GB——当前 160×120 数据完全不需要。
 
-## 3. 文本编码（`videogen/models/clip_text_encoder.py`）
+## 3. 文本编码（`vg/models/clip_text_encoder.py`）
 
 - **模型**：frozen CLIP ViT-B/32 text tower（`CLIPTextModel`，63M 参数，冻结），权重来自 ModelScope `openai-mirror/clip-vit-base-patch32`，本地目录 `ckpt/clip-vit-base-patch32`（`ckpt/` 已 gitignore）。
 - **接口**：`ClipTextEncoder.encode(prompts: Sequence[str]) -> EncodedText(embeddings [N, 77, 512], attention_mask [N, 77] bool)`；`max_length=77`，超长截断；空列表 / 非 str 抛 `ValueError`。
@@ -97,7 +97,7 @@ PY
 PYTHONPATH=. python scripts/cache_latents.py --config configs/latent_cache.json
 ```
 
-- 配置 `configs/latent_cache.json`：`source_dir` / `output_dir` / `splits` / `encode_frames: 49` / `batch_size: 8` / `save_dtype: float16`，嵌套 `vae` 段（checkpoint、module path、z_dim=16、cuda、bfloat16）与 `text` 段（model_dir、max_length=77、cuda、bfloat16）。
+- 配置 `configs/latent_cache.json`（由 `scripts/gen_configs.py` 从 `proto/vg_config.proto` 的 `LatentCacheConfig` 生成）：`source_dir` / `output_dir` / `splits` / `encode_frames: 49` / `batch_size: 8` / `save_dtype: float16`，嵌套 `vae` 段（checkpoint、module path、z_dim=16、cuda、bfloat16）与 `text` 段（model_dir、max_length=77、cuda、bfloat16）。
 - 实测耗时：train ~24 分钟 + test ~8 分钟（4,497 clips，bs=8，bf16 autocast，RTX 5080 Laptop）。
 
 ## 6. 测试（`tests/test_wan_vae.py`、`tests/test_clip_text_encoder.py`、`tests/test_latent_cache.py`）
@@ -105,7 +105,7 @@ PYTHONPATH=. python scripts/cache_latents.py --config configs/latent_cache.json
 - `WanVaeAdapter`：tiny `WanVAE_`（dim=4）与真实权重 round-trip；T=50 被拒绝；H/W 非 8 倍数被拒绝；decode clamp。
 - `ClipTextEncoder`：输出 shape `[N,L,D]` + mask、空串 2 tokens、长 prompt 截断、空列表 / 非 str 抛错、参数冻结。
 - `LatentCachePipeline`：最小合成数据端到端（tiny VAE + tiny CLIP）：输出 shape/dtype、与直接 VAE encode 数值一致、tail batch、短于 `encode_frames` / 缺文件报错。
-- 全量测试：`python -m pytest tests/ -q` → 105 passed。
+- 全量测试：`python -m pytest tests/ -q` → 128 passed（含配置 proto/JSON 校验与生成、VAE/CLIP 适配、cache pipeline）。
 
 ## 7. 对后续 DiT 训练的含义
 

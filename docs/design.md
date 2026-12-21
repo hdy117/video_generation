@@ -7,7 +7,7 @@
 >
 > **2026-12-06 数据策略变更（用户决定）**：预处理改为源视频 320×240 → **resize 160×120**；5 秒窗口（10 Hz，50 帧）；**短于 5 秒的 clip 直接丢弃，不再 last-frame pad**。
 >
-> **2026-12-21 架构变更（用户决定）**：VAE 不再自训（下文第 5.2 节 tiny 3D VAE 的 loss / 训练细节已不再适用），改为 **frozen Wan2.1 VAE**（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `videogen/models/wan_vae.py` 的 `WanVaeAdapter` 接入，不改 `vae/wan2.1/` 源码）。Wan-VAE：3D causal，**spatial 8× / temporal 4×**，**16 latent channels**，126.9M 参数，bf16 autocast（权重 fp32 冻结）。帧数硬约束 **`T = 4k + 1`**（且 H、W 被 8 整除）；数据 50 帧编码前裁成 **49 帧**（丢弃最后一帧），得到 latent `[B, 16, 13, 15, 20]`（已按 Wan per-channel mean/std 标准化）。文本编码仍为 frozen CLIP ViT-B/32，且已离线缓存。下文保留的 128×128 / 8ch / tiny VAE 推导仅作历史对照；实际以 `configs/*.json`、`docs/01-data.md`、`docs/02-latent-cache.md` 为准。
+> **2026-12-21 架构变更（用户决定）**：VAE 不再自训（下文第 5.2 节 tiny 3D VAE 的 loss / 训练细节已不再适用），改为 **frozen Wan2.1 VAE**（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `vg/models/wan_vae.py` 的 `WanVaeAdapter` 接入，不改 `vae/wan2.1/` 源码）。Wan-VAE：3D causal，**spatial 8× / temporal 4×**，**16 latent channels**，126.9M 参数，bf16 autocast（权重 fp32 冻结）。帧数硬约束 **`T = 4k + 1`**（且 H、W 被 8 整除）；数据 50 帧编码前裁成 **49 帧**（丢弃最后一帧），得到 latent `[B, 16, 13, 15, 20]`（已按 Wan per-channel mean/std 标准化）。文本编码仍为 frozen CLIP ViT-B/32，且已离线缓存。下文保留的 128×128 / 8ch / tiny VAE 推导仅作历史对照；实际以 `configs/*.json`、`docs/01-data.md`、`docs/02-latent-cache.md` 为准。
 
 ---
 
@@ -201,7 +201,7 @@ flowchart LR
 
 ### 5.2 VAE（已改为 frozen Wan2.1 VAE）
 
-> **2026-12-21 起，本节实际使用 `WanVaeAdapter`（`videogen/models/wan_vae.py`）包装的 frozen Wan2.1 VAE**：3D causal，spatial 8× / temporal 4×，16 latent channels，126.9M 参数，bf16 autocast。接口契约：`video float [B,3,T,H,W] ∈ [-1,1]`，`T = 4k+1`、`H % 8 == 0`、`W % 8 == 0` → `latent float [B,16,(T-1)//4+1,H/8,W/8]`（已按 Wan mean/std 标准化）；`decode` 反向并 clamp 到 `[-1,1]`。数据 50 帧 → 裁成 49 帧 → latent `[B,16,13,15,20]`。实测 160×120/49 帧：PSNR ≈ 34.9 dB，encode+decode peak VRAM ≈ 0.92 GB，bf16 单条 encode ≈ 0.18 s / decode ≈ 0.26 s。
+> **2026-12-21 起，本节实际使用 `WanVaeAdapter`（`vg/models/wan_vae.py`）包装的 frozen Wan2.1 VAE**：3D causal，spatial 8× / temporal 4×，16 latent channels，126.9M 参数，bf16 autocast。接口契约：`video float [B,3,T,H,W] ∈ [-1,1]`，`T = 4k+1`、`H % 8 == 0`、`W % 8 == 0` → `latent float [B,16,(T-1)//4+1,H/8,W/8]`（已按 Wan mean/std 标准化）；`decode` 反向并 clamp 到 `[-1,1]`。数据 50 帧 → 裁成 49 帧 → latent `[B,16,13,15,20]`。实测 160×120/49 帧：PSNR ≈ 34.9 dB，encode+decode peak VRAM ≈ 0.92 GB，bf16 单条 encode ≈ 0.18 s / decode ≈ 0.26 s。
 > 下文 5.2.1–5.2.4 为原自训 tiny 3D VAE 方案，仅作历史对照保留，**不再实现、不参与训练**。
 
 #### 5.2.1 结构（历史：tiny 3D VAE，已废弃）
@@ -312,7 +312,7 @@ flowchart TB
 #### 5.3.4 Text encoder
 
 - **Frozen CLIP ViT-B/32**（ModelScope `openai-mirror/clip-vit-base-patch32`，已下载到 `ckpt/clip-vit-base-patch32`）。
-- 实现：`ClipTextEncoder`（`videogen/models/clip_text_encoder.py`），只加载 text tower（`CLIPTextModel`，63M 参数，冻结），输出 `EncodedText(embeddings [N, 77, 512], attention_mask [N, 77])`。
+- 实现：`ClipTextEncoder`（`vg/models/clip_text_encoder.py`），只加载 text tower（`CLIPTextModel`，63M 参数，冻结），输出 `EncodedText(embeddings [N, 77, 512], attention_mask [N, 77])`。
 - Text hidden states：`[B, 77, 512]`；用 linear 投影到 `384`，作为 cross-attention 的 K/V。
 - 保留 attention mask，屏蔽 padding tokens（缓存中为 `text_mask.npy`）。
 - Text dropout：训练时 10% 换成空 prompt 的 embedding（缓存第 357 行），供 CFG 使用。
@@ -397,7 +397,7 @@ $$
 | 项目 | 估计 |
 |---|---|
 | DiT 参数量 | ~30M |
-| Tokens / sample | 1,600 |
+| Tokens / sample | 1,040（1×2×2 patch，H pad 15→16） |
 | Forward FLOPs / sample | ~140 GFLOPs（粗估，含 attention 与 MLP） |
 | Training FLOPs / sample | ~3× forward |
 | Batch 16 每 step | ~6.7 TFLOPs |
@@ -535,7 +535,7 @@ video_generation/
 │   ├── 04-training.md              # 超参、显存、日志、故障排查
 │   └── 05-results.md               # 训练曲线、样例、评估
 ├── proto/
-│   └── videogen_config.proto         # config schema（data / latent cache / model / training）
+│   └── vg_config.proto         # config schema（data / latent cache / model / training）
 ├── configs/
 │   ├── data_ucf101_51va.json
 │   ├── wan_vae.json
@@ -553,7 +553,7 @@ video_generation/
 │   ├── train_dit.py
 │   ├── sample.py
 │   └── evaluate.py
-├── videogen/
+├── vg/
 │   ├── interfaces/                 # Protocol / ABC only, zero implementation
 │   │   ├── data.py                 # ClipDataset / LatentDataset
 │   │   ├── logger.py               # MetricsLogger
@@ -578,8 +578,8 @@ video_generation/
 │   │   ├── euler.py                # Euler ODE
 │   │   └── cfg.py                  # classifier-free guidance
 │   ├── proto/                      # generated protobuf (do not edit)
-│   │   ├── videogen_config_pb2.py
-│   │   └── videogen_config_pb2.pyi
+│   │   ├── vg_config_pb2.py
+│   │   └── vg_config_pb2.pyi
 │   ├── config.py                   # JSON -> proto validate -> dataclass
 │   ├── config_types.py             # frozen dataclass configs
 │   ├── factory.py                  # build_* from config
@@ -653,12 +653,13 @@ video_generation/
 pytest tests/ -q
 ```
 
-覆盖（当前已实现 105 个测试）：
+覆盖（当前已实现 128 个测试）：
 
 - `WanVaeAdapter`：合法 `T=4k+1` shape、T=50 被拒绝、H/W 非 8 倍数被拒绝、decode clamp、真实权重 160×120/49 帧 round-trip；
 - `ClipTextEncoder`：输出 `[N,77,512]` + mask、空串 2 tokens、长 prompt 截断、空列表/非 str 拒绝；
 - `LatentCachePipeline`：latent/text/meta 输出 shape 与 dtype、与直接 VAE encode 数值一致、tail batch、缺文件/帧数不足报错；
 - `MemmapArrayWriter`：fp16/uint8 round-trip、compact、错误 shape/dtype 拒绝；
+- 配置：`proto/vg_config.proto` 生成 `vg/proto/vg_config_pb2.{py,pyi}`；`configs/*.json` 由 `scripts/gen_configs.py` 生成并与 proto builder 一致；JSON ↔ proto 互转 round-trip；未知字段/重复 key/非法枚举被拒绝；
 - 待补：patchify / unpatchify round-trip、flow matching 边界（`t=0` / `t=1`）、Euler sampler shape、memmap dataset batch。
 
 ### 11.2 Smoke test
@@ -670,6 +671,7 @@ pytest tests/ -q
 ### 11.3 完整验证
 
 ```bash
+# 先 pip install -e .，或每条命令前加 PYTHONPATH=.
 python scripts/download_dataset.py --config configs/data_ucf101_51va.json
 python scripts/preprocess.py --config configs/data_ucf101_51va.json
 python scripts/cache_latents.py --config configs/latent_cache.json

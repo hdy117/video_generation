@@ -1,8 +1,9 @@
-"""Adapter around the frozen Wan2.1 VAE without modifying its source tree."""
+"""frozen Wan2.1 VAE 的适配器；不修改 vae/wan2.1/ 源码。"""
 
 from __future__ import annotations
 
 import contextlib
+from contextlib import AbstractContextManager
 import importlib.util
 from pathlib import Path
 from types import ModuleType
@@ -11,15 +12,15 @@ from typing import Sequence
 import torch
 import torch.nn as nn
 
-from videogen.utils.dtypes import SUPPORTED_DTYPES, resolve_dtype
+from vg.utils.dtypes import SUPPORTED_DTYPES, resolve_dtype
 
 
 def load_wan_vae_module(path: Path) -> ModuleType:
-    """Load wan/modules/vae.py by file path, bypassing wan/__init__.py imports."""
+    """按文件路径加载 wan/modules/vae.py，绕过 wan/__init__.py 的重型导入。"""
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Wan2.1 VAE module not found: {path}")
-    spec = importlib.util.spec_from_file_location("videogen_wan_vae_module", path)
+    spec = importlib.util.spec_from_file_location("vg_wan_vae_module", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load Wan2.1 VAE module from {path}")
     module = importlib.util.module_from_spec(spec)
@@ -28,12 +29,11 @@ def load_wan_vae_module(path: Path) -> ModuleType:
 
 
 class WanVaeAdapter:
-    """Frozen Wan2.1 causal 3D VAE with explicit shape validation.
+    """frozen Wan2.1 causal 3D VAE，带显式 shape 校验。
 
-    Wan2.1 compresses video by 4x time and 8x8 space into 16 channels and
-    normalizes the latent with pretrained per-channel mean/std. Its encoder
-    silently drops frames when T % 4 != 1 (chunking is 1, 4, 4, ...), so this
-    adapter rejects such inputs instead of losing frames.
+    Wan2.1 把视频按时间 4×、空间 8×8 压到 16 通道，并用预训练 per-channel
+    mean/std 标准化 latent。原生 encoder 在 T % 4 != 1 时按 1,4,4,... 分块会
+    静默丢帧，所以本 adapter 直接拒绝这类输入（抛 ValueError）。
 
     video:  float [B, 3, T, H, W] in [-1, 1], T % 4 == 1, H % 8 == 0, W % 8 == 0
             -> latent: float [B, 16, (T - 1) // 4 + 1, H // 8, W // 8]
@@ -57,10 +57,12 @@ class WanVaeAdapter:
             raise ValueError("scale must contain [mean, 1/std]")
         if dtype not in SUPPORTED_DTYPES:
             raise ValueError(f"unsupported dtype {dtype!r}")
-        self._device = torch.device(device)
-        self._dtype = dtype
-        self._z_dim = int(z_dim)
+        self._device: torch.device = torch.device(device)
+        self._dtype: torch.dtype = dtype
+        self._z_dim: int = int(z_dim)
+        # 冻结参数并切到 eval 模式：VAE 只做离线编码/解码
         self._model = model.eval().requires_grad_(False).to(self._device)
+        # scale = [mean, 1/std]，用于 latent 标准化/反标准化
         self._scale = [tensor.to(self._device) for tensor in scale]
 
     @property
@@ -77,28 +79,35 @@ class WanVaeAdapter:
 
     @torch.no_grad()
     def encode(self, video: torch.Tensor) -> torch.Tensor:
-        """Encode video [B, 3, T, H, W] in [-1, 1] to latent [B, 16, (T-1)//4+1, H/8, W/8]."""
+        """编码视频 [B, 3, T, H, W] ∈ [-1, 1] -> latent [B, 16, (T-1)//4+1, H/8, W/8]。"""
         self._validate_video(video)
-        x = video.to(device=self._device, dtype=next(self._model.parameters()).dtype)
+        # 权重是 fp32，输入转成权重 dtype 后在 autocast 下计算
+        x: torch.Tensor = video.to(
+            device=self._device, dtype=next(self._model.parameters()).dtype
+        )
         with self._autocast():
-            latent = self._model.encode(x, self._scale)
+            latent: torch.Tensor = self._model.encode(x, self._scale)
         return latent.float()
 
     @torch.no_grad()
     def decode(self, latent: torch.Tensor) -> torch.Tensor:
-        """Decode latent [B, 16, T_lat, H_lat, W_lat] to video [B, 3, 4*T_lat-3, 8*H_lat, 8*W_lat] in [-1, 1]."""
+        """解码 latent [B, 16, T_lat, H_lat, W_lat] -> 视频 [B, 3, 4*T_lat-3, 8*H_lat, 8*W_lat] ∈ [-1, 1]。"""
         self._validate_latent(latent)
-        z = latent.to(device=self._device, dtype=next(self._model.parameters()).dtype)
+        z: torch.Tensor = latent.to(
+            device=self._device, dtype=next(self._model.parameters()).dtype
+        )
         with self._autocast():
-            video = self._model.decode(z, self._scale)
+            video: torch.Tensor = self._model.decode(z, self._scale)
         return video.float().clamp_(-1.0, 1.0)
 
-    def _autocast(self):
+    def _autocast(self) -> AbstractContextManager[None]:
+        """bf16/fp16 时返回 CUDA autocast 上下文；fp32 或 CPU 时为空上下文。"""
         if self._device.type == "cuda" and self._dtype is not torch.float32:
             return torch.amp.autocast("cuda", dtype=self._dtype)
         return contextlib.nullcontext()
 
     def _validate_video(self, video: torch.Tensor) -> None:
+        """校验视频 shape / 取值；违反 T=4k+1 等硬约束直接抛 ValueError。"""
         if video.ndim != 5 or video.shape[1] != 3:
             raise ValueError(
                 "video must have shape [B, 3, T, H, W], "
@@ -116,6 +125,7 @@ class WanVaeAdapter:
             )
 
     def _validate_latent(self, latent: torch.Tensor) -> None:
+        """校验 latent shape：必须是 [B, z_dim, T_lat, H_lat, W_lat] 且 T_lat >= 1。"""
         if latent.ndim != 5 or latent.shape[1] != self._z_dim:
             raise ValueError(
                 f"latent must have shape [B, {self._z_dim}, T, H, W], "

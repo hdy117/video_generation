@@ -8,11 +8,11 @@
 
 - 硬件：单卡 RTX 5080 **Laptop**，16,303 MiB VRAM，`sm_120`，130 W 功耗墙。
 - 软件：Python 3.12，PyTorch 2.13.0+cu130，torchvision 0.28，transformers 5.14，ffmpeg 8.0.1。
-- 当前阶段：数据阶段已实现；VAE 固定为 frozen Wan2.1 VAE（`WanVaeAdapter` 已接入）；DiT/训练阶段尚未开始（见 `docs/plan.md`）。
+- 当前阶段：数据预处理已实现；VAE 固定为 frozen Wan2.1 VAE（`WanVaeAdapter`）且 CLIP 文本编码器（`ClipTextEncoder`）已接入；离线 latent/text cache 已完成；配置由 proto schema 约束（JSON + `vg_config_pb2`）；DiT/训练阶段尚未开始（见 `docs/plan.md`）。
 
 ## 1. 不可违反的约束
 
-1. **DiT from scratch，VAE 用预训练**：DiT 从零训练；VAE 固定使用 frozen Wan2.1 VAE 权重（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `videogen/models/wan_vae.py` 的 `WanVaeAdapter` 接入，**不修改 `vae/wan2.1/` 源码**）。允许使用 frozen CLIP text encoder 做条件、VGG/LPIPS 做 loss；所有 pretrained 组件必须在 `docs/design.md` 中列明。
+1. **DiT from scratch，VAE 用预训练**：DiT 从零训练；VAE 固定使用 frozen Wan2.1 VAE 权重（`vae/wan2.1/ckpt/Wan2.1_VAE.pth`，经 `vg/models/wan_vae.py` 的 `WanVaeAdapter` 接入，**不修改 `vae/wan2.1/` 源码**）。允许使用 frozen CLIP text encoder 做条件、VGG/LPIPS 做 loss；所有 pretrained 组件必须在 `docs/design.md` 中列明。
 2. **v1 数据规格**：160×120（源 320×240 resize），10 Hz，50 帧（5 秒），text-conditional；短于 5 秒的 clip 丢弃，不 pad。模型层的 latent/token 表需按此重算（见 `docs/design.md` 顶部变更说明）。**Wan2.1 VAE 要求帧数满足 `T = 4k + 1`（且 `H % 8 == 0`、`W % 8 == 0`）**；数据 50 帧编码前裁成 49 帧（丢最后一帧），或训练时用合法帧数（如 49/53），不满足时 adapter 抛 `ValueError`。
 3. **只走 latent diffusion**：frozen Wan2.1 VAE + latent DiT。不要在 pixel-space 上做 full-attention DiT（token 数不可接受）。
 4. **数据**：`MTEB/UCF101-51VA`（ModelScope，5.4 GB）。仅研究/学习用途，不得再分发原始视频；`data/` 加入 `.gitignore`。
@@ -41,7 +41,7 @@
 
 ### 2.2 接口与实现分离
 
-- `videogen/interfaces/` **只放 `typing.Protocol` / `abc.ABC`，不放任何实现**。
+- `vg/interfaces/` **只放 `typing.Protocol` / `abc.ABC`，不放任何实现**。
 - 实现放 `models/`、`data/`、`training/`、`sampling/`、`utils/`；**实现可以 import interfaces，interfaces 不能 import 实现**。
 - 只在这些真正会替换/多实现的地方抽 interface：
   - `TextEncoder`
@@ -51,7 +51,7 @@
   - `ClipDataset` / `LatentDataset`
 - **不要为了抽象而抽象**：只有一个实现、且没有测试替身需求的 class，不强行造 interface。
 - **依赖注入（dependency injection）**：所有协作者从构造函数传入；trainer 不自己创建 model，model 不自己创建 optimizer。
-- **Factory 统一构造**：`videogen/factory.py` 提供 `build_*` 函数，根据 config 的 `type` 字段返回具体实现。CLI 脚本只做三步：`parse config → build objects → run`。
+- **Factory 统一构造**：`vg/factory.py` 提供 `build_*` 函数，根据 config 的 `type` 字段返回具体实现。CLI 脚本只做三步：`parse config → build objects → run`。
 - 公开 API 通过各 package 的 `__init__.py` 导出；内部方法用 `_` 前缀。
 - 优先 `typing.Protocol`（结构化接口）；只有需要共享部分实现时才用 `abc.ABC`。
 
@@ -61,7 +61,7 @@
 - 一个函数只做一件事；函数超过 ~60 行就拆。
 - 重复逻辑放 `utils/` 或基类，不复制粘贴。
 - 配置进 JSON + dataclass；CLI 参数保持最少，复杂配置只走 JSON。
-- **Config schema 以 `proto/videogen_config.proto` 为准**：所有 JSON 先经 protobuf（`json_format.ParseDict(..., ignore_unknown_fields=False)`）校验字段名/类型/枚举，再转 frozen dataclass（`videogen/config_types.py`）。改字段先改 `.proto`，再跑 `python scripts/gen_proto.py` 重新生成 `videogen/proto/videogen_config_pb2.{py,pyi}`；**`configs/*.json` 由 `scripts/gen_configs.py` 中的 proto builder 直接生成**（不要手改 JSON），改完 builder 跑 `PYTHONPATH=. python scripts/gen_configs.py`。JSON ↔ proto 互转走 `videogen/config_proto.py`（`json_to_proto` / `proto_to_dict` / `proto_to_json` / `write_proto_json`；重复 key、未知字段、非法枚举都抛 `ValueError`）。
+- **Config schema 以 `proto/vg_config.proto` 为准**：所有 JSON 先经 protobuf（`json_format.ParseDict(..., ignore_unknown_fields=False)`）校验字段名/类型/枚举，再转 frozen dataclass（`vg/config_types.py`）。改字段先改 `.proto`，再跑 `python scripts/gen_proto.py` 重新生成 `vg/proto/vg_config_pb2.{py,pyi}`；**`configs/*.json` 由 `scripts/gen_configs.py` 中的 proto builder 直接生成**（不要手改 JSON），改完 builder 跑 `PYTHONPATH=. python scripts/gen_configs.py`。JSON ↔ proto 互转走 `vg/config_proto.py`（`json_to_proto` / `proto_to_dict` / `proto_to_json` / `write_proto_json`；重复 key、未知字段、非法枚举都抛 `ValueError`）。
 - 注释解释 **why**，不解释 what；每个 tensor 必须标 shape。
 - 不引入不必要的依赖；优先标准库 + torch + 已安装包。
 
@@ -75,7 +75,7 @@
 ### 2.5 最小示例（照着写）
 
 ```python
-# videogen/interfaces/text_encoder.py
+# vg/interfaces/text_encoder.py
 from typing import Protocol
 import torch
 
@@ -91,7 +91,7 @@ class TextEncoder(Protocol):
 ```
 
 ```python
-# videogen/models/clip_text_encoder.py
+# vg/models/clip_text_encoder.py
 import torch
 from transformers import CLIPModel, CLIPTokenizer
 
@@ -138,14 +138,14 @@ trainer.fit()
 
 ## 3. 固定架构（v1）
 
-> **注意：** 下表部分内容（DiT token 数、VAE 细节）仍按旧 128×128 + 自训 tiny VAE 编写。现 VAE 固定为 frozen Wan2.1 VAE：160×120、T=49（`T % 4 == 1`）时 latent 为 `[B, 16, 13, 15, 20]`；2×2 patch 不整除 15，DiT token 数需重算（latent height pad 到 16 后为 13×8×10 = 1,040 tokens）。模型配置在重新 `bench.py` 后再定稿。
+> **注意：** VAE 固定为 frozen Wan2.1 VAE：160×120、T=49（`T % 4 == 1`）时 latent 为 `[B, 16, 13, 15, 20]`；DiT 用 patch 1×2×2（latent height pad 15→16）→ `13 × 8 × 10 = 1,040` tokens，patch dim 64。模型与训练配置见 `configs/model_dit.json` / `configs/train_dit.json`（由 `proto/vg_config.proto` 生成），`bench.py` 实测后再定稿。
 
 | 组件 | 规格 |
 |---|---|
 | 分辨率 / 帧率 / 长度 | 160×120 / 10 Hz / 50 帧（编码前裁成 49 帧） |
 | VAE | frozen Wan2.1 VAE：3D causal，spatial 8×，temporal 4×，16 latent channels，126.9M 参数，bf16 autocast（权重 fp32 冻结） |
 | Latent | 160×120、T=49 → `[B, 16, 13, 15, 20]`（已按 Wan mean/std 标准化） |
-| DiT | patch 1×2×2，1,600 tokens（待按新 latent 重算），d=384，12 blocks，6 heads，cross-attn to text |
+| DiT | patch 1×2×2（H pad 15→16），1,040 tokens，d=384，12 layers，6 heads，cross-attn to text（`configs/model_dit.json`） |
 | 条件 | frozen CLIP ViT-B/32，`[B, 77, 512]` → 384；10% prompt dropout；CFG 3–5 |
 | Diffusion | rectified flow：`x_t=(1-t)x_0+t x_1`，目标 `x_1-x_0`，Euler 25–50 steps |
 | Caption | 51 类 canonical English description + 5–8 templates |
@@ -205,6 +205,8 @@ trainer.fit()
 - 文本行顺序：按 `captions.json` 的 `class_names` 依次排列每个类的 prompts，最后一行是空串 `""`（`unconditional_row`），供 CFG 使用。
 - 训练阶段只读缓存：`text_index.json` 提供每个类对应的 embedding 行号。
 
+**日志：** 统一用 `from vg.utils import get_logger; log = get_logger(__name__)`（loguru，stderr，默认 INFO，环境变量 `VG_LOG_LEVEL=DEBUG` 可调）。
+
 ## 4. 仓库结构
 
 ```text
@@ -220,7 +222,7 @@ video_generation/
 │   ├── 04-training.md
 │   └── 05-results.md
 ├── proto/
-│   └── videogen_config.proto     # config schema（data / latent cache / model / training）
+│   └── vg_config.proto     # config schema（data / latent cache / model / training）
 ├── configs/
 │   ├── data_ucf101_51va.json
 │   ├── wan_vae.json
@@ -230,6 +232,7 @@ video_generation/
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
+│   ├── export_clips.py
 │   ├── bench.py
 │   ├── cache_latents.py
 │   ├── gen_proto.py            # regenerate protobuf .py/.pyi
@@ -237,7 +240,7 @@ video_generation/
 │   ├── train_dit.py
 │   ├── sample.py
 │   └── evaluate.py
-├── videogen/
+├── vg/
 │   ├── interfaces/             # Protocol / ABC only, zero implementation
 │   │   ├── data.py
 │   │   ├── logger.py
@@ -255,8 +258,8 @@ video_generation/
 │   │   ├── preprocess.py
 │   │   └── captions.py
 │   ├── proto/                  # generated protobuf (do not edit)
-│   │   ├── videogen_config_pb2.py
-│   │   └── videogen_config_pb2.pyi
+│   │   ├── vg_config_pb2.py
+│   │   └── vg_config_pb2.pyi
 │   ├── training/
 │   │   ├── trainer.py          # BaseTrainer (template method)
 │   │   ├── dit_trainer.py
@@ -265,24 +268,28 @@ video_generation/
 │   │   ├── euler.py
 │   │   └── cfg.py
 │   ├── config.py               # JSON -> proto validate -> dataclass
+│   ├── config_proto.py         # JSON <-> proto conversion helpers
 │   ├── config_types.py         # frozen dataclass configs
 │   ├── factory.py              # build_* from config
 │   └── utils/
 │       ├── video_io.py
 │       ├── memmap_writer.py
 │       ├── dtypes.py
-│       ├── logging.py
+│       ├── logging.py          # get_logger (loguru)
 │       ├── checkpoint.py
 │       └── seed.py
-├── tests/
-│   ├── test_shapes.py
-│   ├── test_flow.py
-│   └── test_data.py
+├── tests/                      # 128 个测试（python -m pytest tests/ -q）
+│   ├── test_config*.py         # JSON/proto 配置校验、互转、生成一致性
+│   ├── test_wan_vae.py / test_clip_text_encoder.py / test_latent_cache.py
+│   ├── test_pipeline.py / test_preprocess.py / ...
+│   └── test_shapes.py / test_flow.py（DiT 阶段待补）
 ├── data/                       # gitignored
 └── outputs/                    # gitignored
 ```
 
 ## 5. 常用命令
+
+> 脚本导入 `vg` 包：`pip install -e .` 一次即可，或运行时加 `PYTHONPATH=.`（如 `PYTHONPATH=. python scripts/cache_latents.py ...`）。
 
 ```bash
 # 数据
@@ -324,9 +331,9 @@ pytest tests/ -q
 
 ## 7. 当前状态与下一步
 
-- 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`videogen/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`videogen/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`videogen/data/latent_cache.py` + `scripts/cache_latents.py`）；DiT/训练阶段尚未开始。
-- 下一步：DiT + flow matching 训练（读 `data/latents/ucf101_51va/` 缓存）。
-- 待验证：DiT 实际 VRAM 与 step time（先跑 `scripts/bench.py`）。
+- 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；DiT/训练阶段尚未开始。
+- 下一步：DiT + flow matching 训练（`configs/model_dit.json` + `configs/train_dit.json`，读 `data/latents/ucf101_51va/` 缓存）。
+- 待验证：DiT 实际 VRAM 与 step time（先跑 `scripts/bench.py --config configs/model_dit.json`）。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考

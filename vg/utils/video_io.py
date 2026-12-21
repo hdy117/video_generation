@@ -1,4 +1,4 @@
-"""In-memory video decoding with PyAV."""
+"""基于 PyAV 的内存视频解码 / MP4 编码（不落临时文件）。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class DecodedVideo:
-    """Decoded RGB video. frames: uint8 [T, H, W, 3]."""
+    """解码后的 RGB 视频。frames: uint8 [T, H, W, 3]，fps: 源帧率。"""
 
     frames: np.ndarray
     fps: float
@@ -20,7 +20,7 @@ class DecodedVideo:
 
 @dataclass(frozen=True)
 class VideoInfo:
-    """Container metadata without decoding frames."""
+    """不解码帧、只从容器元数据读出的信息。"""
 
     duration_s: float | None
     fps: float | None
@@ -29,10 +29,10 @@ class VideoInfo:
 
 
 class AvVideoReader:
-    """Decode encoded video bytes without touching the filesystem."""
+    """直接解码内存中的视频 bytes（不写磁盘）。"""
 
     def read(self, data: bytes) -> DecodedVideo:
-        """Decode all frames; output frames are uint8 [T, H, W, 3]."""
+        """解码全部帧，输出 frames 为 uint8 [T, H, W, 3]。"""
         container = self._open(data)
         try:
             stream = self._video_stream(container)
@@ -53,11 +53,11 @@ class AvVideoReader:
         return DecodedVideo(frames=np.stack(frames), fps=float(fps))
 
     def probe(self, data: bytes) -> VideoInfo:
-        """Read duration, fps, and frame size from container metadata."""
-        container = self._open(data)
+        """从容器元数据读取时长、帧率和分辨率（不解码帧）。"""
+        container: av.container.InputContainer = self._open(data)
         try:
-            stream = self._video_stream(container)
-            duration = None
+            stream: av.video.stream.VideoStream = self._video_stream(container)
+            duration: float | None = None
             if stream.duration is not None and stream.time_base is not None:
                 duration = float(stream.duration * stream.time_base)
             elif container.duration is not None:
@@ -111,10 +111,13 @@ def write_mp4(
     if height % 2 or width % 2:
         raise ValueError("H.264/yuv420p requires even height and width")
 
-    selected = codec if codec in av.codec.codecs_available else "mpeg4"
+    # libx264 不可用时回退到 mpeg4
+    selected: str = codec if codec in av.codec.codecs_available else "mpeg4"
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), mode="w", format="mp4") as container:
-        stream = container.add_stream(selected, rate=max(1, int(round(fps))))
+        stream: av.video.stream.VideoStream = container.add_stream(
+            selected, rate=max(1, int(round(fps)))
+        )
         stream.width = int(width)
         stream.height = int(height)
         stream.pix_fmt = "yuv420p"

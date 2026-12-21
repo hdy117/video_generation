@@ -1,5 +1,5 @@
 [project]
-name = "videogen"
+name = "vg"
 version = "0.1.0"
 description = "From-scratch tiny text-to-video model for learning"
 requires-python = ">=3.12"
@@ -12,6 +12,7 @@ dependencies = [
     "matplotlib",
     "Pillow",
     "protobuf",
+    "loguru",
 ]
 
 [build-system]
@@ -20,7 +21,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["videogen*"]
+include = ["vg*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

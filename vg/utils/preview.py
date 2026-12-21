@@ -1,4 +1,4 @@
-"""Render dataset previews and duration histograms."""
+"""渲染数据集预览图（帧网格）与时长直方图。"""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ from pathlib import Path
 
 import matplotlib
 
+# 无界面后端：只保存 PNG，不弹窗
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 
 class DataPreviewWriter:
-    """Save human-readable previews of preprocessed clips."""
+    """保存人类可读的预处理结果预览图。"""
 
     def save_clip_grid(
         self,
@@ -24,11 +25,11 @@ class DataPreviewWriter:
         class_names: Sequence[str],
         target_fps: float,
     ) -> None:
-        """Save a [N, T, H, W, 3] uint8 tensor as an N x 10 frame grid."""
+        """把 [N, T, H, W, 3] uint8 画成 N × 10 帧的网格图。"""
         if len(clips) == 0:
             return
-        num_frames = min(10, clips.shape[1])
-        frame_indices = np.linspace(
+        num_frames: int = min(10, clips.shape[1])
+        frame_indices: np.ndarray = np.linspace(
             0, clips.shape[1] - 1, num_frames
         ).round().astype(int)
 
@@ -59,7 +60,7 @@ class DataPreviewWriter:
     def save_duration_histogram(
         self, path: Path, durations: Mapping[str, Sequence[float]]
     ) -> None:
-        """Save one duration histogram per split."""
+        """为每个 split 保存一张时长直方图。"""
         if not durations:
             return
         fig, axes = plt.subplots(

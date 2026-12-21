@@ -33,9 +33,9 @@
 ### Task 1: Shared dtype resolver
 
 **Files:**
-- Create: `videogen/utils/dtypes.py`
+- Create: `vg/utils/dtypes.py`
 - Create: `tests/test_dtypes.py`
-- Modify: `videogen/models/wan_vae.py` (import `resolve_dtype` from utils, keep re-export)
+- Modify: `vg/models/wan_vae.py` (import `resolve_dtype` from utils, keep re-export)
 
 **Interfaces:**
 - Produces: `resolve_dtype(name: str) -> torch.dtype`, `SUPPORTED_DTYPES: tuple[torch.dtype, ...]`
@@ -48,7 +48,7 @@
 ### Task 2: Generic memmap array writer
 
 **Files:**
-- Create: `videogen/utils/memmap_writer.py`
+- Create: `vg/utils/memmap_writer.py`
 - Create: `tests/test_memmap_writer.py`
 
 **Interfaces:**
@@ -64,11 +64,11 @@
 ### Task 3: CLIP text encoder + config
 
 **Files:**
-- Create: `videogen/models/clip_text_encoder.py`
+- Create: `vg/models/clip_text_encoder.py`
 - Create: `tests/test_clip_text_encoder.py`
-- Modify: `videogen/config.py` (`ClipTextConfig`, `load_clip_text_config`)
-- Modify: `videogen/models/__init__.py` (export `ClipTextEncoder`, `EncodedText`)
-- Modify: `videogen/factory.py` (`build_clip_text_encoder`)
+- Modify: `vg/config.py` (`ClipTextConfig`, `load_clip_text_config`)
+- Modify: `vg/models/__init__.py` (export `ClipTextEncoder`, `EncodedText`)
+- Modify: `vg/factory.py` (`build_clip_text_encoder`)
 
 **Interfaces:**
 - Produces:
@@ -85,8 +85,8 @@
 
 **Files:**
 - Create: `configs/latent_cache.yaml`
-- Modify: `videogen/config.py` (`LatentCacheConfig`, `load_latent_cache_config`, refactor vae parsing helper)
-- Modify: `videogen/factory.py` (`build_latent_cache_pipeline`)
+- Modify: `vg/config.py` (`LatentCacheConfig`, `load_latent_cache_config`, refactor vae parsing helper)
+- Modify: `vg/factory.py` (`build_latent_cache_pipeline`)
 
 **Interfaces:**
 - Produces:
@@ -99,10 +99,10 @@
 ### Task 5: LatentCachePipeline + CLI
 
 **Files:**
-- Create: `videogen/data/latent_cache.py`
+- Create: `vg/data/latent_cache.py`
 - Create: `scripts/cache_latents.py`
 - Create: `tests/test_latent_cache.py`
-- Modify: `videogen/factory.py` (wire pipeline: WanVaeAdapter + ClipTextEncoder)
+- Modify: `vg/factory.py` (wire pipeline: WanVaeAdapter + ClipTextEncoder)
 
 **Interfaces:**
 - Produces:

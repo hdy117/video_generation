@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -10,9 +11,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from videogen.config import DataConfig, DatasetConfig, PreprocessConfig
-from videogen.data.captions import CLASS_NAMES
-from videogen.factory import build_data_preprocessor
+from vg.config import DataConfig, DatasetConfig, PreprocessConfig
+from vg.data.captions import CLASS_NAMES
+from vg.factory import build_data_preprocessor
 
 
 def write_split(
@@ -68,7 +69,7 @@ def make_config(tmp_path: Path) -> DataConfig:
 
 
 def test_pipeline_keeps_resolution_and_discards_short_clips(
-    tmp_path: Path, video_bytes_factory
+    tmp_path: Path, video_bytes_factory: Callable[..., bytes]
 ) -> None:
     long_clip = video_bytes_factory(num_frames=60, fps=10.0)  # 6 s
     short_clip = video_bytes_factory(num_frames=20, fps=10.0)  # 2 s
@@ -133,7 +134,7 @@ def test_pipeline_keeps_resolution_and_discards_short_clips(
 
 
 def test_pipeline_writes_empty_split_when_all_clips_are_short(
-    tmp_path: Path, video_bytes_factory
+    tmp_path: Path, video_bytes_factory: Callable[..., bytes]
 ) -> None:
     short_clip = video_bytes_factory(num_frames=20, fps=10.0)
     long_clip = video_bytes_factory(num_frames=60, fps=10.0)
@@ -165,7 +166,7 @@ def test_pipeline_writes_empty_split_when_all_clips_are_short(
 
 
 def test_pipeline_records_decode_failures_and_skips_them(
-    tmp_path: Path, video_bytes_factory
+    tmp_path: Path, video_bytes_factory: Callable[..., bytes]
 ) -> None:
     long_clip = video_bytes_factory(num_frames=60, fps=10.0)
     write_split(
@@ -194,7 +195,7 @@ def test_pipeline_records_decode_failures_and_skips_them(
 
 
 def test_pipeline_rejects_mismatched_class_names(
-    tmp_path: Path, video_bytes_factory
+    tmp_path: Path, video_bytes_factory: Callable[..., bytes]
 ) -> None:
     raw = tmp_path / "raw"
     write_split(

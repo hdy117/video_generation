@@ -1,9 +1,10 @@
-"""Map config dtype names to torch dtypes."""
+"""把配置中的 dtype 名称映射到 torch.dtype。"""
 
 from __future__ import annotations
 
 import torch
 
+# 配置里允许的 dtype 名称
 SUPPORTED_DTYPE_NAMES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 SUPPORTED_DTYPES: tuple[torch.dtype, ...] = (
     torch.float32,
@@ -11,6 +12,7 @@ SUPPORTED_DTYPES: tuple[torch.dtype, ...] = (
     torch.bfloat16,
 )
 
+# 名称 -> torch.dtype 查表
 _DTYPES: dict[str, torch.dtype] = {
     "float32": torch.float32,
     "float16": torch.float16,
@@ -19,7 +21,7 @@ _DTYPES: dict[str, torch.dtype] = {
 
 
 def resolve_dtype(name: str) -> torch.dtype:
-    """Map a config dtype name to a torch.dtype; reject unknown names."""
+    """把配置 dtype 名称转成 torch.dtype；未知名称抛 ValueError。"""
     try:
         return _DTYPES[name]
     except KeyError as exc:
