@@ -2,7 +2,7 @@ from sympy import ff
 import torch, math
 import torch.nn as nn
 import torch.nn.functional as F
-from utils import get_logger
+from vg.utils import get_logger
 
 logger = get_logger()
 
@@ -56,7 +56,7 @@ class AttentionBase(nn.Module):
             )
 
         self.d_h_model = self.d_model // self.n_head
-        self.scale_value: float = math.sqrt(self.d_h_model)
+        self.scale_value: float = math.sqrt(1.0 / self.d_h_model)
 
         # q,k,v projection
         self.q_proj = nn.Linear(in_features=self.d_model, out_features=self.d_model)
@@ -138,13 +138,9 @@ class SelfAttentionFast(AttentionBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # dims
-        x_shape: torch.Size = x.size()
+        x_shape: torch.Size = x.shape
         lead_dims = x_shape[:-2]
         n_tokens: int = x_shape[-2]
-
-        # q, k, v projection
-        q: torch.Tensor = self.q_proj_func(x)
-        k: torch.Tensor = self.k_proj_func(x)
 
         # pre check
         self.pre_check_input_(x)
@@ -171,7 +167,7 @@ class SelfAttentionFast(AttentionBase):
             q,
             k,
             v,
-            dropout_p=self.drop_out,
+            dropout_p=self.dropout_prob,
             is_causal=self.is_casual,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
@@ -211,18 +207,17 @@ class CrossAttentionFast(AttentionBase):
 
     def forward(self, x: torch.Tensor, x_kv: torch.Tensor) -> torch.Tensor:
         # dims
-        x_shape: torch.Size = x.size()
+        x_shape: torch.Size = x.shape
         lead_dims = x_shape[:-2]
         n_tokens: int = x_shape[-2]
+
+        x_kv_shape: torch.Size = x_kv.shape
+        lead_dims_kv = x_kv_shape[:-2]
+        n_tokens_kv: int = x_kv_shape[-2]
 
         # pre check
         self.pre_check_input_(x)
         self.pre_check_input_(x_kv)
-
-        # pre check
-        if x_kv.shape()[-2] != n_tokens:
-            logger.error(f"Input size mismatch: {x_kv.shape()[-2]} != {n_tokens}")
-            raise ValueError(f"Input size mismatch: {x_kv.shape()[-2]} != {n_tokens}")
 
         # x norm
         x_norm: torch.Tensor = self.x_norm(x)
@@ -235,19 +230,19 @@ class CrossAttentionFast(AttentionBase):
 
         # [..., n_head/n_kv_head, n_tokens, d_h_model]
         q = q.view(*lead_dims, n_tokens, self.n_head, self.d_h_model).transpose(-2, -1)
-        k = k.view(*lead_dims, n_tokens, self.n_kv_head, self.d_h_model).transpose(
-            -2, -1
-        )
-        v = v.view(*lead_dims, n_tokens, self.n_kv_head, self.d_h_model).transpose(
-            -2, -1
-        )
+        k = k.view(
+            *lead_dims_kv, n_tokens_kv, self.n_kv_head, self.d_h_model
+        ).transpose(-2, -1)
+        v = v.view(
+            *lead_dims_kv, n_tokens_kv, self.n_kv_head, self.d_h_model
+        ).transpose(-2, -1)
 
         # scaled dot production
         attn_output: torch.Tensor = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            dropout_p=self.drop_out,
+            dropout_p=self.dropout_prob,
             is_causal=self.is_casual,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
