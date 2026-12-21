@@ -127,20 +127,6 @@ class AttentionBase(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError("forward method must be implemented in subclass")
 
-    def get_cache_tensor(
-        self, x: torch.Tensor, cache: list[torch.Tensor]
-    ) -> torch.Tensor:
-        if len(cache) == 0:
-            return x
-        else:
-            return torch.cat(cache, dim=-2)
-
-    def push_into_cache(self, x: torch.Tensor, cache: list[torch.Tensor]) -> None:
-        if len(cache) >= self.max_kv_cache:
-            cache.pop(0)
-        cache.append(x)
-        return None
-
 
 class SelfAttentionFast(AttentionBase):
     def __init__(
@@ -293,21 +279,10 @@ class CrossAttentionFast(AttentionBase):
         )
         self.kv_norm = nn.LayerNorm(d_model)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        x_kv: torch.Tensor,
-        attn_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Cross-attention + FFN block。
-
-        x:    [..., n_tokens, d_model]    (query)
-        x_kv: [..., n_tokens_kv, d_model] (key/value)
-        attn_mask: 可选，[B, n_tokens_kv] 或 [B, 1, 1, n_tokens_kv] 的 bool mask
-                   （True = 参与注意力，False = 屏蔽），或同形状的 additive float mask。
-                   用于屏蔽文本 embedding 的 padding token；None 表示不屏蔽。
-        -> [..., n_tokens, d_model]
-        """
+    def qkv_proj_(
+        self, x: torch.Tensor, x_kv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Cross-attention 的 Query, key, value projection。"""
         # dims
         x_shape: torch.Size = x.shape
         lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
@@ -316,12 +291,6 @@ class CrossAttentionFast(AttentionBase):
         x_kv_shape: torch.Size = x_kv.shape
         lead_dims_kv: tuple[int, ...] = tuple(x_kv_shape[:-2])
         n_tokens_kv: int = x_kv_shape[-2]
-
-        # pre check
-        self.pre_check_input_(x)
-        self.pre_check_input_(x_kv)
-        if attn_mask is not None:
-            attn_mask = self._prepare_attn_mask(attn_mask, x, n_tokens_kv)
 
         # x norm
         x_norm: torch.Tensor = self.x_norm(x)
@@ -342,14 +311,32 @@ class CrossAttentionFast(AttentionBase):
             *lead_dims_kv, n_tokens_kv, self.n_kv_head, self.d_h_model
         ).transpose(-3, -2)
 
+        return q, k, v
+
+    def cross_attn_(
+        self,
+        x: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+        is_causal: bool,
+        dropout_prob: float,
+    ) -> torch.Tensor:
+        """Cross-attention + FFN block。"""
+        # dims
+        x_shape: torch.Size = x.shape
+        lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
+        n_tokens: int = x_shape[-2]
+
         # scaled dot production -> [..., n_head, n_tokens, d_h_model]
         attn_output: torch.Tensor = F.scaled_dot_product_attention(
             q,
             k,
             v,
             attn_mask=attn_mask,
-            dropout_p=self.dropout_prob if self.training else 0.0,
-            is_causal=self.is_causal,
+            dropout_p=dropout_prob,
+            is_causal=is_causal,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
         )
@@ -366,6 +353,78 @@ class CrossAttentionFast(AttentionBase):
 
         # ffn
         out: torch.Tensor = attn_output + self.ffn(attn_output_norm)
+
+        return out
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        x_kv: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Cross-attention + FFN block。
+
+        x:    [..., n_tokens, d_model]    (query)
+        x_kv: [..., n_tokens_kv, d_model] (key/value)
+        attn_mask: 可选，[B, n_tokens_kv] 或 [B, 1, 1, n_tokens_kv] 的 bool mask
+                   （True = 参与注意力，False = 屏蔽），或同形状的 additive float mask。
+                   用于屏蔽文本 embedding 的 padding token；None 表示不屏蔽。
+        -> [..., n_tokens, d_model]
+        """
+        # pre check
+        self.pre_check_input_(x)
+        self.pre_check_input_(x_kv)
+        if attn_mask is not None:
+            attn_mask = self._prepare_attn_mask(attn_mask, x, x_kv.shape[-2])
+
+        # qkv
+        q, k, v = self.qkv_proj_(x, x_kv)
+
+        # attention and ffn output
+        out = self.cross_attn_(
+            x,
+            q,
+            k,
+            v,
+            attn_mask,
+            is_causal=self.is_causal,
+            dropout_prob=self.dropout_prob if self.training else 0.0,
+        )
+
+        return out
+
+    @torch.no_grad()
+    def inference(
+        self,
+        x: torch.Tensor,
+        x_kv: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Cross-attention + FFN block（推理，无梯度）。
+
+        x:    [..., n_tokens, d_model]    (query)
+        x_kv: [..., n_tokens_kv, d_model] (key/value)
+        attn_mask: 可选，同 forward。
+        -> [..., n_tokens, d_model]
+        """
+        # pre check
+        self.pre_check_input_(x)
+        self.pre_check_input_(x_kv)
+        if attn_mask is not None:
+            attn_mask = self._prepare_attn_mask(attn_mask, x, x_kv.shape[-2])
+
+        q, k, v = self.qkv_proj_(x, x_kv)
+
+        # attention and ffn output
+        out = self.cross_attn_(
+            x,
+            q,
+            k,
+            v,
+            attn_mask,
+            is_causal=False,
+            dropout_prob=0.0,
+        )
 
         return out
 
