@@ -60,7 +60,7 @@ class CrossAttentionFast(AttentionBase):
 
         return q, k, v
 
-    def cross_attn_(
+    def _attn_block_(
         self,
         x: torch.Tensor,
         q: torch.Tensor,
@@ -128,7 +128,7 @@ class CrossAttentionFast(AttentionBase):
         q, k, v = self.qkv_proj_(x, x_kv)
 
         # attention and ffn output
-        out = self.cross_attn_(
+        out = self._attn_block_(
             x,
             q,
             k,
@@ -163,7 +163,7 @@ class CrossAttentionFast(AttentionBase):
         q, k, v = self.qkv_proj_(x, x_kv)
 
         # attention and ffn output
-        out = self.cross_attn_(
+        out = self._attn_block_(
             x,
             q,
             k,

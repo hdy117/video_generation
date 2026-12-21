@@ -53,7 +53,7 @@ class SelfAttentionFast(AttentionBase):
 
         return q, k, v
 
-    def self_attn_(self, x, q, k, v, is_causal, dropout_prob):
+    def _attn_block_(self, x, q, k, v, is_causal, dropout_prob):
         # dims
         x_shape: torch.Size = x.shape
         lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
@@ -97,7 +97,7 @@ class SelfAttentionFast(AttentionBase):
         q, k, v = self.qkv_proj_(x)
 
         # attention and ffn output
-        out = self.self_attn_(
+        out = self._attn_block_(
             x,
             q,
             k,
@@ -122,7 +122,7 @@ class SelfAttentionFast(AttentionBase):
         # add kv cache here, to do @dongyuan.hu
 
         # attention and ffn output
-        out = self.self_attn_(
+        out = self._attn_block_(
             x,
             q,
             k,
