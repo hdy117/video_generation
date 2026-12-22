@@ -19,6 +19,8 @@ class CrossAttentionFast(AttentionBase):
             d_model=d_model,
             n_head=n_head,
             n_kv_head=n_kv_head,
+            # cross-attention 没有因果概念：Q/KV 是两段序列，KV 是完整条件；
+            # 固定 is_causal=False（AttentionBase 需要该参数，但本类不再读取）
             is_causal=False,
             max_kv_cache=max_kv_cache,
             drop_out=drop_out,
@@ -75,7 +77,6 @@ class CrossAttentionFast(AttentionBase):
         k: torch.Tensor,
         v: torch.Tensor,
         attn_mask: torch.Tensor | None,
-        is_causal: bool,
         dropout_prob: float,
     ) -> torch.Tensor:
         """Cross-attention + FFN block。
@@ -85,6 +86,8 @@ class CrossAttentionFast(AttentionBase):
         v: [..., n_kv_head, Lkv, d_h]
         attn_mask: None 或可广播到 [..., n_head, Lq, Lkv] 的 bool/additive float mask
         -> [..., Lq, d_model]
+
+        Cross-attention 没有因果概念（K/V 是完整给出的条件序列），is_causal 恒为 False。
         """
         # dims
         x_shape: torch.Size = x.shape
@@ -100,7 +103,7 @@ class CrossAttentionFast(AttentionBase):
             v,
             attn_mask=attn_mask,
             dropout_p=dropout_prob,
-            is_causal=is_causal,
+            is_causal=False,
             scale=self.scale_value,
             enable_gqa=self.n_head != self.n_kv_head,
         )
@@ -130,8 +133,11 @@ class CrossAttentionFast(AttentionBase):
 
         x:    [..., n_tokens, d_model]    (query)
         x_kv: [..., n_tokens_kv, d_model] (key/value)
-        attn_mask: 可选，[B, n_tokens_kv] 或 [B, 1, 1, n_tokens_kv] 的 bool mask
-                   （True = 参与注意力，False = 屏蔽），或同形状的 additive float mask。
+        attn_mask: 可选，通用形状 [..., a, b, n_tokens_kv] 的 bool/int mask
+                   （True/1 = 参与注意力，False/0 = 屏蔽），或 additive float mask。
+                   a = head 维（1 / n_kv_head / n_head），b = query 维（1 / Lq），
+                   也接受 [*lead, b, kv] / [*lead, kv] / [n_kv] / [Lq, n_kv] 简写；
+                   详见 _prepare_attn_mask。
                    用于屏蔽文本 embedding 的 padding token；None 表示不屏蔽。
         -> [..., n_tokens, d_model]
 
@@ -166,7 +172,6 @@ class CrossAttentionFast(AttentionBase):
             k,
             v,
             attn_mask,
-            is_causal=self.is_causal,
             dropout_prob=self.dropout_prob if self.training else 0.0,
         )
 
@@ -207,7 +212,6 @@ class CrossAttentionFast(AttentionBase):
             k,
             v,
             attn_mask,
-            is_causal=False,
             dropout_prob=0.0,
         )
 
@@ -232,13 +236,17 @@ class CrossAttentionFast(AttentionBase):
                 head=1 或 n_head 的 mask）
             - ...（前面任意维）= lead dims，与 x 的 lead dims 广播匹配
               （每一维为 1 或等于 x 对应维，例如 batch=1 可广播到任意 batch）
-        也支持省略维度（左补 1）的简写：
-            x 的 lead 维个数 = L 时，
+        也支持省略维度（左补 1）的简写；x 的 lead 维个数 = L 时：
             - rank = L + 3：[*lead, a, b, n_kv]（完整形式）
             - rank = L + 2：[*lead, b, n_kv]（head 缺省为 1）
             - rank = L + 1：[*lead, n_kv]（head、query 缺省为 1）
-              - 特例：2D [Lq, n_kv]（当首维不等于 batch 时视为 query mask）
-        输出：与 x 同秩的 [*broadcast_lead, head, query, n_tokens_kv]
+              - 特例：L == 1 且 rank == 2 时，若首维不等于 batch，则 [Lq, n_kv]
+                视为省略 batch 的 query mask -> [1, 1, Lq, n_kv]
+            - rank = 2（L >= 2）：[b, n_kv]，省略全部 lead dims 和 head 的
+              query mask（对所有 lead 维广播），b 必须为 1 或 Lq
+            - rank = 1：[n_kv]，head、query 和 lead 维全部缺省为 1
+        输出：[*lead, head, query, n_tokens_kv]，秩 = x.ndim + 1（x 是
+              [*lead, Lq, d_model]）；lead 维为 1 时由 SDPA 广播。
         dtype：整型（如 text_mask.npy 的 uint8：1=有效，0=padding）转 bool；
                bool 保持；浮点视为 additive 保持原样。
         device：自动迁到与 x 相同 device。
@@ -246,6 +254,7 @@ class CrossAttentionFast(AttentionBase):
         形状示例（B=2, T=3, Lq=5, Lkv=9, n_head=4, n_kv_head=2）：
 
             x: [B, Lq, D]（L=1）
+            [Lkv]               -> [1, 1, 1, Lkv]
             [B, Lkv]            -> [B, 1, 1, Lkv]
             [Lq, Lkv]           -> [1, 1, Lq, Lkv]
             [B, Lq, Lkv]        -> [B, 1, Lq, Lkv]
@@ -255,10 +264,12 @@ class CrossAttentionFast(AttentionBase):
             x: [B, T, Lq, D]（L=2）
             [B, T, 1, Lq, Lkv]  -> [B, T, 1, Lq, Lkv]
             [B, 1, 1, Lkv]      -> [B, 1, 1, 1, Lkv]（T 维广播）
+            [Lq, Lkv]           -> [1, 1, 1, Lq, Lkv]（lead 维广播）
+            [Lkv]               -> [1, 1, 1, 1, Lkv]
         """
-        if attn_mask.ndim < 2:
+        if attn_mask.ndim < 1:
             raise ValueError(
-                "attn_mask must be 2D/3D/4D or [..., a, b, n_tokens_kv], "
+                "attn_mask must end with n_tokens_kv; expected [..., a, b, n_tokens_kv], "
                 f"got shape {tuple(attn_mask.shape)}"
             )
         # 最后一维必须等于 kv 序列长度（mask 作用在 key/value 的 token 维）
@@ -277,7 +288,7 @@ class CrossAttentionFast(AttentionBase):
         n_tokens_q: int = x.shape[-2]
         lead_ndim: int = len(lead_dims)
 
-        # 1) 规范化为 [*lead, head, query, kv]
+        # 1) 规范化为 [*lead, head, query, kv]（秩 = lead_ndim + 3）
         if mask.ndim == lead_ndim + 3:
             # [*lead, a, b, kv]：完整形式
             pass
@@ -287,7 +298,6 @@ class CrossAttentionFast(AttentionBase):
         elif mask.ndim == lead_ndim + 1:
             if (
                 mask.ndim == 2
-                and lead_ndim >= 1
                 and mask.shape[0] not in (1, lead_dims[0])
                 and mask.shape[0] in (1, n_tokens_q)
             ):
@@ -296,9 +306,17 @@ class CrossAttentionFast(AttentionBase):
             else:
                 # [*lead, kv]：缺 head、query 维，各补 1
                 mask = mask.unsqueeze(lead_ndim).unsqueeze(lead_ndim + 1)
+        elif mask.ndim == 2:
+            # [b, kv]：省略全部 lead dims 和 head 的 query mask
+            # （x 有 >= 2 个 lead 维时，如 x [B, T, Lq, D] + mask [Lq, kv]）
+            mask = mask[(None,) * (lead_ndim + 1)]
+        elif mask.ndim == 1:
+            # [kv]：head、query、lead dims 全部缺省为 1
+            mask = mask[(None,) * (lead_ndim + 2)]
         else:
             raise ValueError(
-                f"attn_mask must be 2D/3D/4D or [..., a, b, n_tokens_kv], "
+                f"attn_mask must be [..., a, b, n_tokens_kv] "
+                f"(or shorthand [*lead, kv] / [b, kv] / [kv]), "
                 f"got shape {tuple(mask.shape)} for x shape {tuple(x.shape)}"
             )
 

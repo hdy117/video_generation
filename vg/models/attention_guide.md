@@ -227,7 +227,7 @@ Cross-Attention:
 ### 4.3 交叉注意力的工程特点
 
 - **输出长度由 query 决定**：`Lq` 和 `Lkv` 可以完全不同（如 1,040 个视频 token 看 77 个文本 token）。
-- **通常不需要 causal mask**：每个 query 位置都可以看所有有效的 key（padding 除外）。我们的 `CrossAttentionFast` 没有 `is_causal` 参数（恒为 `False`）。
+- **没有 causal 概念**：每个 query 位置都可以看所有有效的 key（padding 除外）。我们的 `CrossAttentionFast` 没有 `is_causal` 参数，内部 SDPA 恒 `is_causal=False`。
 - **通常不需要 rolling KV cache**：
   - `x_kv` 在一条样本里是固定的（同一条文本 embedding）。
   - 如果真要做优化，是「**static condition KV cache**」：一次算好文本的 k/v，整个扩散采样过程（50 步 × 12 层）复用；但实测文本 k/v 投影只占 cross-attn 的 ~3%、整个 DiT block 的 ~1%，收益很小，且要处理 CFG 的 cond/uncond 两路和 batch 变化，一般不做。
@@ -301,31 +301,40 @@ Diffusion DiT（我们）:
 
 ### 6.3 我们代码支持的通用 mask 形状 `[..., a, b, n_tokens_kv]`
 
-`CrossAttentionFast._prepare_attn_mask` 把 mask 规范化成与 `x` 同秩的
-`[*broadcast_lead, head, query, n_tokens_kv]`：
+`CrossAttentionFast._prepare_attn_mask` 把 mask 规范化成
+`[*lead, head, query, n_tokens_kv]`，秩 = `x.ndim + 1`（`x` 是 `[*lead, Lq, d_model]`；
+lead 维为 1 时交给 SDPA 广播）：
 
-| 形状 | 含义 | 规范化后 |
+| 形状（`x` 的 lead 维个数 = L） | 含义 | 规范化后 |
 |---|---|---|
-| `[..., n_tokens_kv]` | 省略 head / query | 补 1：`[..., 1, 1, n_tokens_kv]` |
-| `[..., b, n_tokens_kv]` | `b` = query 位置（1 或 Lq） | 补 head 维：`[..., 1, b, n_tokens_kv]` |
-| `[..., a, b, n_tokens_kv]` | `a` = head 维：`1` / `n_kv_head` / `n_head` | `n_kv_head` 时沿 head 维 `repeat_interleave` 到 `n_head` |
-| `[Lq, n_tokens_kv]`（2D 且首维 = Lq） | 每个 query 位置不同 mask | `[1, 1, Lq, n_tokens_kv]` |
+| `[*lead, a, b, n_tokens_kv]` | 完整形式 | 原样（`n_kv_head` 时沿 head 维 `repeat_interleave` 到 `n_head`） |
+| `[*lead, b, n_tokens_kv]` | 省略 head | 补 1：`[*lead, 1, b, n_tokens_kv]` |
+| `[*lead, n_tokens_kv]` | 省略 head / query | 补 1：`[*lead, 1, 1, n_tokens_kv]` |
+| `[Lq, n_tokens_kv]`（2D 且首维 ≠ batch） | 每个 query 位置不同 mask | `[1, ..., 1, Lq, n_tokens_kv]` |
+| `[n_tokens_kv]`（1D） | 所有维都共用列 mask | `[1, ..., 1, n_tokens_kv]` |
 
 其他规则：
 
+- `a` = head 维：`1` / `n_kv_head` / `n_head`；`b` = query 维：`1` 或 `Lq`；
 - `...`（lead dims）必须能广播到 `x` 的 lead dims（每维为 1 或相等，如 batch=1 可广播）；
 - 整型 mask（如 `text_mask.npy` 的 `uint8`，1=有效、0=padding）自动转 `bool`；
 - mask 自动迁移到与 `x` 相同的 device；
-- `b` 不合法（既不是 1 也不是 Lq）、`a` 不合法（既不是 1 / n_kv_head / n_head）、最后一维 != `n_tokens_kv`、lead 维不匹配 → 抛 `ValueError`。
+- `b` 不合法（既不是 1 也不是 Lq）、`a` 不合法（既不是 1 / n_kv_head / n_head）、最后一维 != `n_tokens_kv`、lead 维不匹配、0 维标量、秩高于 `L + 3` → 抛 `ValueError`。
 
 示例（B=2, Lq=5, Lkv=9, n_head=4, n_kv_head=2）：
 
 ```text
+  x [2, 5, 32]（L=1）
+  mask [9]                     → [1, 1, 1, 9]         所有 query/head/batch 共用列 mask
   mask [2, 9]                  → [2, 1, 1, 9]         所有 query/head 共用列 mask
+  mask [5, 9]                  → [1, 1, 5, 9]         每个 query 位置不同（省略 batch）
   mask [2, 5, 9]               → [2, 1, 5, 9]         每个 query 位置不同
   mask [2, 4, 5, 9]            → [2, 4, 5, 9]         per-head（n_head）
   mask [2, 2, 5, 9]            → [2, 4, 5, 9]         per-kv-head → 展开到 q heads
-  x [2, 3, 5, 32], mask [2, 3, 1, 5, 9] → [2, 3, 1, 5, 9]（lead dims 一致）
+  x [2, 3, 5, 32]（L=2）
+  mask [5, 9]                  → [1, 1, 1, 5, 9]      lead 维全部广播
+  mask [2, 3, 1, 5, 9]         → [2, 3, 1, 5, 9]      lead dims 一致
+  mask [2, 3, 1, 1, 9]         → [2, 3, 1, 1, 9]
 ```
 
 ---
@@ -369,9 +378,10 @@ x ─► x_norm (LayerNorm) ─► q_proj / k_proj / v_proj ─► q,k,v
 
 - `qkv_proj_(x, x_kv)`：`x` 过 `x_norm → q_proj`；`x_kv` 过 `kv_norm → k_proj / v_proj`。
 - `forward(x, x_kv, attn_mask=None)`：训练用。
-- `inference(x, x_kv, attn_mask=None)`：推理用（`@torch.no_grad()`，dropout=0，恒 `is_causal=False`）。
+- `inference(x, x_kv, attn_mask=None)`：推理用（`@torch.no_grad()`，dropout=0）。
+- `_attn_block_`：不接收 `is_causal`（cross-attention 没有因果概念，SDPA 恒 `is_causal=False`）。
 - `_prepare_attn_mask`：见第 6.3 节。
-- 不支持 `is_causal`（构造参数里没有）。
+- 不支持也不暴露 `is_causal`（构造参数里没有；`AttentionBase` 的 `self.is_causal` 恒为 `False` 且本类不再读取）。
 
 ### 7.4 `RollingKVCache`（`vg/models/rolling_cache.py`）
 
