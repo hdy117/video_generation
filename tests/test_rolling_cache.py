@@ -228,3 +228,16 @@ def test_append_rejects_wrong_dtype() -> None:
 def test_rejects_non_positive_dimensions(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="positive"):
         RollingKVCache(**kwargs)
+
+
+def test_append_zero_tokens_is_noop() -> None:
+    cache: RollingKVCache = _make_cache()
+    cache.append(*_chunk(0))
+
+    cache.append(
+        torch.zeros(2, H, 0, D), torch.zeros(2, H, 0, D)
+    )
+
+    assert cache.length == 1
+    k, _ = cache.get()
+    assert k.shape == (2, H, 1, D)

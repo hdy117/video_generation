@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from vg.models.attention_base import AttentionBase
+from vg.models.rolling_cache import RollingKVCache
 
 
 class SelfAttentionFast(AttentionBase):
@@ -24,6 +25,8 @@ class SelfAttentionFast(AttentionBase):
             drop_out=drop_out,
             ffn_factor=ffn_factor,
         )
+        # 推理用 rolling KV cache；首次 inference 时按输入形状惰性创建
+        self.kv_cache: RollingKVCache | None = None
 
     def qkv_proj_(
         self, x: torch.Tensor
@@ -53,7 +56,16 @@ class SelfAttentionFast(AttentionBase):
 
         return q, k, v
 
-    def _attn_block_(self, x, q, k, v, is_causal, dropout_prob):
+    def _attn_block_(
+        self,
+        x: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        is_causal: bool,
+        dropout_prob: float,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # dims
         x_shape: torch.Size = x.shape
         lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
@@ -64,6 +76,7 @@ class SelfAttentionFast(AttentionBase):
             q,
             k,
             v,
+            attn_mask=attn_mask,
             dropout_p=dropout_prob,
             is_causal=is_causal,
             scale=self.scale_value,
@@ -110,16 +123,56 @@ class SelfAttentionFast(AttentionBase):
 
     @torch.no_grad()
     def inference(self, x: torch.Tensor) -> torch.Tensor:
-        """Self-attention + FFN block。
+        """Self-attention + FFN block（推理）。
 
         x: [..., n_tokens, d_model] -> [..., n_tokens, d_model]
+
+        max_kv_cache == 0 时不使用 cache（等价于 forward）；
+        max_kv_cache > 0 时把 k/v 写入 rolling KV cache（最多保留最近
+        max_kv_cache 个 token），支持 prefill（多 token）与逐 token decode。
         """
         # pre check
         self.pre_check_input_(x)
 
         q, k, v = self.qkv_proj_(x)
+        n_tokens: int = k.shape[-2]
+        kv_len: int = n_tokens
 
-        # add kv cache here, to do @dongyuan.hu
+        if self.max_kv_cache <= 0:
+            # 不启用 cache：直接做一次普通注意力
+            out: torch.Tensor = self._attn_block_(
+                x,
+                q,
+                k,
+                v,
+                is_causal=self.is_causal,
+                dropout_prob=0.0,
+            )
+            return out
+
+        # 惰性创建 / 复用 rolling cache；形状或 dtype 变化时重建
+        cache: RollingKVCache = self._ensure_cache(k)
+        had_history: bool = cache.length > 0
+        cache.append(k, v)
+        k, v = cache.get()
+        kv_len = k.shape[-2]
+
+        attn_mask: torch.Tensor | None = None
+        if not self.is_causal:
+            # 非 causal：每个 query 看全部 cache（历史 + 本次 chunk）
+            is_causal = False
+        elif not had_history:
+            # causal prefill：只有本次的 token，直接用 SDPA 的 is_causal
+            is_causal = True
+        elif n_tokens == 1:
+            # causal 单 token decode：q 看全部 cache；SDPA 的 is_causal 按左上角
+            # 对齐的三角 mask 会只看第 0 个 kv，所以这里关掉
+            is_causal = False
+        else:
+            # causal 多 token decode：显式 causal mask，q 位置 i 允许看 kv 的
+            # [0, (kv_len - n_tokens) + i]
+            attn_mask = self._decode_causal_mask(k, n_tokens, kv_len)
+            is_causal = False
 
         # attention and ffn output
         out = self._attn_block_(
@@ -127,8 +180,56 @@ class SelfAttentionFast(AttentionBase):
             q,
             k,
             v,
-            is_causal=False,
+            is_causal=is_causal,
             dropout_prob=0.0,
+            attn_mask=attn_mask,
         )
 
         return out
+
+    def reset_cache(self) -> None:
+        """清空 rolling KV cache（在开始新序列前调用）。"""
+        if self.kv_cache is not None:
+            self.kv_cache.reset()
+
+    def _ensure_cache(self, k: torch.Tensor) -> RollingKVCache:
+        """返回与当前 k 的 lead_dims / n_kv_head / head_dim / dtype / device 匹配的 cache。
+
+        不匹配时重建（重置为新序列）。
+        """
+        lead_dims: tuple[int, ...] = tuple(k.shape[:-3])
+        head_dim: int = k.shape[-1]
+        cache: RollingKVCache | None = self.kv_cache
+        if (
+            cache is None
+            or cache.lead_dims != lead_dims
+            or cache.n_head != self.n_kv_head
+            or cache.head_dim != head_dim
+            or cache.capacity != self.max_kv_cache
+            or cache.k.dtype != k.dtype
+            or cache.k.device != k.device
+        ):
+            cache = RollingKVCache(
+                n_head=self.n_kv_head,
+                head_dim=head_dim,
+                capacity=self.max_kv_cache,
+                lead_dims=lead_dims,
+                dtype=k.dtype,
+                device=k.device,
+            )
+            self.kv_cache = cache
+        return cache
+
+    def _decode_causal_mask(
+        self, k: torch.Tensor, n_tokens: int, kv_len: int
+    ) -> torch.Tensor:
+        """多 token decode 的 causal mask：q 位置 i 可看 kv 的 <= (kv_len - n_tokens) + i。
+
+        -> bool [*lead_dims, 1, n_tokens, kv_len]（True = 保留）
+        """
+        q_pos: torch.Tensor = torch.arange(n_tokens, device=k.device)[:, None]
+        kv_pos: torch.Tensor = torch.arange(kv_len, device=k.device)[None, :]
+        allowed: torch.Tensor = kv_pos <= (kv_len - n_tokens) + q_pos
+        lead_dims: tuple[int, ...] = tuple(k.shape[:-3])
+        mask: torch.Tensor = allowed.view(*([1] * len(lead_dims)), 1, n_tokens, kv_len)
+        return mask.expand(*lead_dims, 1, n_tokens, kv_len)

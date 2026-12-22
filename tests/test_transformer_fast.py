@@ -285,3 +285,270 @@ def test_cross_attention_accepts_cpu_mask_on_cuda_model() -> None:
 
     assert out.shape == (2, 5, D_MODEL)
     assert torch.isfinite(out).all()
+
+
+def _causal_module(max_kv_cache: int) -> SelfAttentionFast:
+    return SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=N_HEAD,
+        is_causal=True,
+        max_kv_cache=max_kv_cache,
+        drop_out=0.0,
+    ).eval()
+
+
+def test_inference_without_cache_matches_forward() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 7, D_MODEL)
+
+    out: torch.Tensor = module.inference(x)
+
+    assert torch.allclose(out, module.forward(x), atol=1e-6)
+    assert module.kv_cache is None
+
+
+def test_inference_prefill_matches_causal_forward() -> None:
+    module = _causal_module(max_kv_cache=16)
+    x: torch.Tensor = torch.randn(2, 7, D_MODEL)
+
+    out: torch.Tensor = module.inference(x)
+
+    assert torch.allclose(out, module.forward(x), atol=1e-6)
+    assert module.kv_cache is not None
+    assert module.kv_cache.length == 7
+
+
+def test_inference_decode_step_matches_full_forward() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=N_HEAD,
+        max_kv_cache=16,
+        drop_out=0.0,
+    ).eval()
+    x_prefill: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_decode: torch.Tensor = torch.randn(2, 1, D_MODEL)
+
+    module.inference(x_prefill)
+    out_decode: torch.Tensor = module.inference(x_decode)
+
+    full: torch.Tensor = module.forward(torch.cat([x_prefill, x_decode], dim=1))
+    assert torch.allclose(out_decode, full[:, -1:], atol=1e-5)
+
+
+def test_inference_causal_decode_step_matches_full_forward() -> None:
+    module = _causal_module(max_kv_cache=16)
+    x_prefill: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_decode: torch.Tensor = torch.randn(2, 1, D_MODEL)
+
+    module.inference(x_prefill)
+    out_decode: torch.Tensor = module.inference(x_decode)
+
+    full: torch.Tensor = module.forward(torch.cat([x_prefill, x_decode], dim=1))
+    assert torch.allclose(out_decode, full[:, -1:], atol=1e-5)
+
+
+def test_inference_causal_multi_token_decode_matches_full_forward() -> None:
+    module = _causal_module(max_kv_cache=16)
+    x_prefill: torch.Tensor = torch.randn(2, 4, D_MODEL)
+    x_decode: torch.Tensor = torch.randn(2, 2, D_MODEL)
+
+    module.inference(x_prefill)
+    out_decode: torch.Tensor = module.inference(x_decode)
+
+    full: torch.Tensor = module.forward(torch.cat([x_prefill, x_decode], dim=1))
+    assert torch.allclose(out_decode, full[:, -2:], atol=1e-5)
+
+
+def test_inference_cache_wraps_around_capacity() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=N_HEAD,
+        max_kv_cache=4,
+        drop_out=0.0,
+    ).eval()
+    xs: list[torch.Tensor] = [torch.randn(2, 1, D_MODEL) for _ in range(5)]
+    module.inference(xs[0])
+    module.inference(xs[1])
+    for step in xs[2:]:
+        out_decode: torch.Tensor = module.inference(step)
+
+    assert module.kv_cache is not None
+    assert module.kv_cache.length == 4
+    # 只保留最后 4 个 token：decode 输出 == 对最后 4 个 token 的非因果 forward 的最后 1 个
+    recent: torch.Tensor = torch.cat(xs[-4:], dim=1)
+    expected: torch.Tensor = module.forward(recent)[:, -1:]
+    assert torch.allclose(out_decode, expected, atol=1e-5)
+
+
+def test_inference_cache_recreated_for_new_lead_dims() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=N_HEAD,
+        max_kv_cache=8,
+        drop_out=0.0,
+    ).eval()
+    module.inference(torch.randn(2, 3, D_MODEL))
+
+    out: torch.Tensor = module.inference(torch.randn(3, 3, D_MODEL))
+
+    assert out.shape == (3, 3, D_MODEL)
+    assert module.kv_cache is not None
+    assert module.kv_cache.lead_dims == (3,)
+    assert module.kv_cache.length == 3
+
+
+def test_reset_cache_restarts_sequence() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=N_HEAD,
+        max_kv_cache=8,
+        drop_out=0.0,
+    ).eval()
+    module.inference(torch.randn(2, 4, D_MODEL))
+
+    module.reset_cache()
+    x: torch.Tensor = torch.randn(2, 3, D_MODEL)
+    out: torch.Tensor = module.inference(x)
+
+    assert module.kv_cache is not None
+    assert module.kv_cache.length == 3
+    assert torch.allclose(out, module.forward(x), atol=1e-6)
+
+
+def test_inference_gqa_decode_matches_full_forward() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=2,
+        max_kv_cache=16,
+        drop_out=0.0,
+    ).eval()
+    x_prefill: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_decode: torch.Tensor = torch.randn(2, 1, D_MODEL)
+
+    module.inference(x_prefill)
+    out_decode: torch.Tensor = module.inference(x_decode)
+
+    full: torch.Tensor = module.forward(torch.cat([x_prefill, x_decode], dim=1))
+    assert torch.allclose(out_decode, full[:, -1:], atol=1e-5)
+
+
+def test_inference_noncausal_multi_token_decode_attends_all_cache() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL,
+        n_head=N_HEAD,
+        n_kv_head=N_HEAD,
+        is_causal=False,
+        max_kv_cache=16,
+        drop_out=0.0,
+    ).eval()
+    x_prefill: torch.Tensor = torch.randn(2, 4, D_MODEL)
+    x_decode: torch.Tensor = torch.randn(2, 2, D_MODEL)
+
+    module.inference(x_prefill)
+    out_decode: torch.Tensor = module.inference(x_decode)
+
+    # 非 causal：decode 的每个 query 看全部 cache（历史 + 本次 chunk），
+    # 与对拼接序列做一次 forward 的最后 2 个输出一致
+    full: torch.Tensor = module.forward(torch.cat([x_prefill, x_decode], dim=1))
+    assert torch.allclose(out_decode, full[:, -2:], atol=1e-5)
+
+
+def test_reset_cache_before_any_inference_is_noop() -> None:
+    module = SelfAttentionFast(d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD)
+    assert module.kv_cache is None
+
+    module.reset_cache()
+
+    assert module.kv_cache is None
+
+
+def test_cross_attention_inference_matches_forward() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask: torch.Tensor = torch.zeros(2, 9, dtype=torch.uint8)
+    mask[:, :4] = 1
+
+    assert torch.allclose(
+        module.inference(x, x_kv), module.forward(x, x_kv), atol=1e-6
+    )
+    assert torch.allclose(
+        module.inference(x, x_kv, attn_mask=mask),
+        module.forward(x, x_kv, attn_mask=mask),
+        atol=1e-6,
+    )
+
+
+def test_cross_attention_accepts_3d_mask() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_3d: torch.Tensor = torch.zeros(2, 5, 9, dtype=torch.bool)
+    mask_3d[:, :, :4] = True
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=mask_3d)
+
+    assert out.shape == (2, 5, D_MODEL)
+    assert torch.isfinite(out).all()
+
+
+def test_cross_attention_rejects_mask_with_bad_ndim() -> None:
+    module = CrossAttentionFast(d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD)
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_1d: torch.Tensor = torch.ones(9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="2D/3D/4D"):
+        module(x, x_kv, attn_mask=mask_1d)
+
+
+def test_cross_attention_rejects_mask_batch_mismatch() -> None:
+    module = CrossAttentionFast(d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD)
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask: torch.Tensor = torch.ones(3, 1, 1, 9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="attn_mask batch"):
+        module(x, x_kv, attn_mask=mask)
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_rejects_non_positive_ffn_factor(bad: int) -> None:
+    with pytest.raises(ValueError, match="ffn_factor"):
+        SelfAttentionFast(d_model=D_MODEL, n_head=N_HEAD, ffn_factor=bad)
+
+
+def test_rejects_non_integer_ffn_factor() -> None:
+    with pytest.raises(ValueError, match="integer"):
+        SelfAttentionFast(d_model=D_MODEL, n_head=N_HEAD, ffn_factor=2.5)
+
+
+def test_non_positive_n_kv_head_falls_back_to_n_head() -> None:
+    module = SelfAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=0, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+
+    assert module.n_kv_head == N_HEAD
+    assert module(x).shape == (2, 5, D_MODEL)
+
+
+def test_attention_base_forward_raises_not_implemented() -> None:
+    base: AttentionBase = AttentionBase(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD
+    )
+
+    with pytest.raises(NotImplementedError):
+        base(torch.randn(2, 5, D_MODEL))
