@@ -29,7 +29,15 @@ class CrossAttentionFast(AttentionBase):
     def qkv_proj_(
         self, x: torch.Tensor, x_kv: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Cross-attention 的 Query, key, value projection。"""
+        """Cross-attention 的 Query, key, value projection。
+
+        q 来自 query 序列 x（如视频 latent tokens），k/v 来自条件序列 x_kv
+        （如 CLIP 文本 tokens）；两者长度可以不同，各自用各自的 lead_dims：
+
+            x    [..., Lq,  d_model] ──x_norm──► q_proj ─► q [..., n_head,    Lq,  d_h]
+            x_kv [..., Lkv, d_model] ──kv_norm─► k_proj ─► k [..., n_kv_head, Lkv, d_h]
+                                   └──────────► v_proj ─► v [..., n_kv_head, Lkv, d_h]
+        """
         # dims
         x_shape: torch.Size = x.shape
         lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
@@ -70,13 +78,22 @@ class CrossAttentionFast(AttentionBase):
         is_causal: bool,
         dropout_prob: float,
     ) -> torch.Tensor:
-        """Cross-attention + FFN block。"""
+        """Cross-attention + FFN block。
+
+        q: [..., n_head,    Lq,  d_h]      (来自 x)
+        k: [..., n_kv_head, Lkv, d_h]      (来自 x_kv)
+        v: [..., n_kv_head, Lkv, d_h]
+        attn_mask: None 或可广播到 [..., n_head, Lq, Lkv] 的 bool/additive float mask
+        -> [..., Lq, d_model]
+        """
         # dims
         x_shape: torch.Size = x.shape
         lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
         n_tokens: int = x_shape[-2]
 
-        # scaled dot production -> [..., n_head, n_tokens, d_h_model]
+        # scaled dot production -> [..., n_head, Lq, d_h_model]
+        # 注意：q 的 token 维是 Lq，k/v 的 token 维是 Lkv（来自 x_kv，可 != Lq）；
+        # enable_gqa=True 时 SDPA 把 n_kv_head 组 k/v 广播到 n_head 组 q
         attn_output: torch.Tensor = F.scaled_dot_product_attention(
             q,
             k,
@@ -117,12 +134,27 @@ class CrossAttentionFast(AttentionBase):
                    （True = 参与注意力，False = 屏蔽），或同形状的 additive float mask。
                    用于屏蔽文本 embedding 的 padding token；None 表示不屏蔽。
         -> [..., n_tokens, d_model]
+
+        流程图（Lq = x 的 token 数，Lkv = x_kv 的 token 数，二者可以不同）：
+
+            x    [..., Lq,  D] ─x_norm─► q_proj ─► q [..., H,   Lq,  d_h] ─┐
+            x_kv [..., Lkv, D] ─kv_norm► k_proj ─► k [..., Hkv, Lkv, d_h] ─┼─ SDPA ─► [..., H, Lq, d_h]
+                                       └► v_proj ─► v [..., Hkv, Lkv, d_h] ─┘
+            attn_mask (可选, 屏蔽 padding) ─────────────────────────────────┘
+            SDPA out ─► transpose/reshape ─► [..., Lq, D] ─► atten_out_proj ─► + x
+                     ─► attn_out_norm ─► ffn ─► + attn_output ─► out [..., Lq, D]
         """
         # pre check
         self.pre_check_input_(x)
         self.pre_check_input_(x_kv)
         if attn_mask is not None:
-            attn_mask = self._prepare_attn_mask(attn_mask, x, x_kv.shape[-2])
+            attn_mask = self._prepare_attn_mask(
+                attn_mask,
+                x,
+                x_kv.shape[-2],
+                n_head=self.n_head,
+                n_kv_head=self.n_kv_head,
+            )
 
         # qkv
         q, k, v = self.qkv_proj_(x, x_kv)
@@ -158,7 +190,13 @@ class CrossAttentionFast(AttentionBase):
         self.pre_check_input_(x)
         self.pre_check_input_(x_kv)
         if attn_mask is not None:
-            attn_mask = self._prepare_attn_mask(attn_mask, x, x_kv.shape[-2])
+            attn_mask = self._prepare_attn_mask(
+                attn_mask,
+                x,
+                x_kv.shape[-2],
+                n_head=self.n_head,
+                n_kv_head=self.n_kv_head,
+            )
 
         q, k, v = self.qkv_proj_(x, x_kv)
 
@@ -180,14 +218,50 @@ class CrossAttentionFast(AttentionBase):
         attn_mask: torch.Tensor,
         x: torch.Tensor,
         n_tokens_kv: int,
+        n_head: int | None = None,
+        n_kv_head: int | None = None,
     ) -> torch.Tensor:
         """校验并规范化 attn_mask，使其可传给 SDPA。
 
-        支持输入形状: [B, n_tokens_kv] / [B, Lq, n_tokens_kv] / [B, 1, 1, n_tokens_kv]；
-        输出统一为 4D；bool: True=保留，float: additive。
-        int 类型（如 text_mask.npy 的 uint8：1=有效，0=padding）会转成 bool。
-        mask 会被迁到与 x 相同的 device。
+        通用形状：[..., a, b, n_tokens_kv]
+            - 最后一维 = n_tokens_kv（mask 作用在 key/value 的 token 维）
+            - b（倒数第二维）= query 位置维：1 或 Lq
+            - a（倒数第三维）= head 维：1 / n_kv_head / n_head
+              * n_kv_head 维会沿 head 维 repeat_interleave 展开到 n_head
+                （GQA：同一组 q heads 共享该 kv head 的 mask；SDPA 只接受
+                head=1 或 n_head 的 mask）
+            - ...（前面任意维）= lead dims，与 x 的 lead dims 广播匹配
+              （每一维为 1 或等于 x 对应维，例如 batch=1 可广播到任意 batch）
+        也支持省略维度（左补 1）的简写：
+            x 的 lead 维个数 = L 时，
+            - rank = L + 3：[*lead, a, b, n_kv]（完整形式）
+            - rank = L + 2：[*lead, b, n_kv]（head 缺省为 1）
+            - rank = L + 1：[*lead, n_kv]（head、query 缺省为 1）
+              - 特例：2D [Lq, n_kv]（当首维不等于 batch 时视为 query mask）
+        输出：与 x 同秩的 [*broadcast_lead, head, query, n_tokens_kv]
+        dtype：整型（如 text_mask.npy 的 uint8：1=有效，0=padding）转 bool；
+               bool 保持；浮点视为 additive 保持原样。
+        device：自动迁到与 x 相同 device。
+
+        形状示例（B=2, T=3, Lq=5, Lkv=9, n_head=4, n_kv_head=2）：
+
+            x: [B, Lq, D]（L=1）
+            [B, Lkv]            -> [B, 1, 1, Lkv]
+            [Lq, Lkv]           -> [1, 1, Lq, Lkv]
+            [B, Lq, Lkv]        -> [B, 1, Lq, Lkv]
+            [B, 1, 1, Lkv]      -> 原样
+            [B, n_kv_head, Lq, Lkv] -> [B, n_head, Lq, Lkv]（GQA 展开）
+            [B, n_head, Lq, Lkv]    -> 原样
+            x: [B, T, Lq, D]（L=2）
+            [B, T, 1, Lq, Lkv]  -> [B, T, 1, Lq, Lkv]
+            [B, 1, 1, Lkv]      -> [B, 1, 1, 1, Lkv]（T 维广播）
         """
+        if attn_mask.ndim < 2:
+            raise ValueError(
+                "attn_mask must be 2D/3D/4D or [..., a, b, n_tokens_kv], "
+                f"got shape {tuple(attn_mask.shape)}"
+            )
+        # 最后一维必须等于 kv 序列长度（mask 作用在 key/value 的 token 维）
         if attn_mask.shape[-1] != n_tokens_kv:
             raise ValueError(
                 f"attn_mask last dim ({attn_mask.shape[-1]}) must equal "
@@ -195,22 +269,82 @@ class CrossAttentionFast(AttentionBase):
             )
         mask: torch.Tensor = attn_mask
         # text_mask.npy 是 uint8，SDPA 只接受 bool / float；1 -> True，0 -> False
+        # 其他整型（int32/int64 等）同样转 bool；浮点 mask 视为 additive，保持原样
         if not mask.dtype.is_floating_point and mask.dtype != torch.bool:
             mask = mask.bool()
-        if mask.ndim == 2:
-            mask = mask[:, None, None, :]
-        elif mask.ndim == 3:
-            mask = mask[:, None, :, :]
-        elif mask.ndim != 4:
+
+        lead_dims: tuple[int, ...] = tuple(x.shape[:-2])
+        n_tokens_q: int = x.shape[-2]
+        lead_ndim: int = len(lead_dims)
+
+        # 1) 规范化为 [*lead, head, query, kv]
+        if mask.ndim == lead_ndim + 3:
+            # [*lead, a, b, kv]：完整形式
+            pass
+        elif mask.ndim == lead_ndim + 2:
+            # [*lead, b, kv]：缺 head 维，补 1
+            mask = mask.unsqueeze(lead_ndim)
+        elif mask.ndim == lead_ndim + 1:
+            if (
+                mask.ndim == 2
+                and lead_ndim >= 1
+                and mask.shape[0] not in (1, lead_dims[0])
+                and mask.shape[0] in (1, n_tokens_q)
+            ):
+                # 2D [Lq, kv]（省略 batch 的 query mask）-> [1, 1, Lq, kv]
+                mask = mask[None, None, :, :]
+            else:
+                # [*lead, kv]：缺 head、query 维，各补 1
+                mask = mask.unsqueeze(lead_ndim).unsqueeze(lead_ndim + 1)
+        else:
             raise ValueError(
-                f"attn_mask must be 2D/3D/4D, got shape {tuple(mask.shape)}"
+                f"attn_mask must be 2D/3D/4D or [..., a, b, n_tokens_kv], "
+                f"got shape {tuple(mask.shape)} for x shape {tuple(x.shape)}"
             )
-        batch: int = x.shape[0]
-        if mask.shape[0] not in (1, batch):
+
+        # 2) lead dims 必须能广播到 x 的 lead dims（每一维为 1 或相等）
+        for i, (m_dim, x_dim) in enumerate(zip(mask.shape[:lead_ndim], lead_dims)):
+            if m_dim not in (1, x_dim):
+                if i == 0:
+                    raise ValueError(
+                        f"attn_mask batch ({m_dim}) must be 1 or "
+                        f"x batch ({x_dim})"
+                    )
+                raise ValueError(
+                    f"attn_mask lead dim {i} ({m_dim}) must be 1 or "
+                    f"x lead dim ({x_dim})"
+                )
+
+        # 3) query 维（b）必须为 1 或 Lq
+        query_dim: int = mask.shape[lead_ndim + 1]
+        if query_dim not in (1, n_tokens_q):
             raise ValueError(
-                f"attn_mask batch ({mask.shape[0]}) must be 1 or " f"x batch ({batch})"
+                f"attn_mask query dim ({query_dim}) must be 1 or "
+                f"x n_tokens ({n_tokens_q})"
             )
-        # mask 可能来自 numpy/CPU（如缓存的 text_mask.npy），与模型 device 对齐
+
+        # 4) head 维（a）：1 / n_kv_head / n_head；n_kv_head 展开到 n_head
+        head_dim: int = mask.shape[lead_ndim]
+        if n_head is not None:
+            allowed_heads: tuple[int, ...] = (
+                (1, n_head) if n_kv_head is None else (1, n_kv_head, n_head)
+            )
+            if head_dim not in allowed_heads:
+                raise ValueError(
+                    f"attn_mask head dim ({head_dim}) must be one of "
+                    f"{allowed_heads}"
+                )
+            if (
+                n_kv_head is not None
+                and head_dim == n_kv_head
+                and n_kv_head != n_head
+            ):
+                # SDPA 的 enable_gqa 只接受 head=1 或 n_head 的 mask；
+                # per-kv-head mask 沿 head 维展开到 n_head（同一组 q heads 共享）
+                repeat: int = n_head // n_kv_head
+                mask = mask.repeat_interleave(repeat, dim=lead_ndim)
+
+        # 5) device 对齐
         if mask.device != x.device:
             mask = mask.to(device=x.device)
         return mask

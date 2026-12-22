@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from vg.models import CrossAttentionFast, SelfAttentionFast
 from vg.models.attention_base import AttentionBase
@@ -552,3 +553,286 @@ def test_attention_base_forward_raises_not_implemented() -> None:
 
     with pytest.raises(NotImplementedError):
         base(torch.randn(2, 5, D_MODEL))
+
+
+def test_cross_attention_inference_does_not_require_grad() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).train()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL, requires_grad=True)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL, requires_grad=True)
+
+    out: torch.Tensor = module.inference(x, x_kv)
+
+    assert out.requires_grad is False
+
+
+def test_cross_attention_backward_produces_finite_gradients() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    )
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL, requires_grad=True)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL, requires_grad=True)
+
+    out: torch.Tensor = module(x, x_kv)
+    out.sum().backward()
+
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert x_kv.grad is not None and torch.isfinite(x_kv.grad).all()
+
+
+def test_cross_attention_gqa_matches_manual_attention() -> None:
+    # GQA: n_kv_head < n_head 时，k/v 组广播到 q 的 head 组
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=2, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+
+    out: torch.Tensor = module(x, x_kv)
+
+    assert out.shape == (2, 5, D_MODEL)
+    # 与手动展开 GQA 后的标准 attention 结果一致
+    with torch.no_grad():
+        q, k, v = module.qkv_proj_(x, x_kv)
+        repeat: int = N_HEAD // 2
+        k_rep: torch.Tensor = k.repeat_interleave(repeat, dim=-3)
+        v_rep: torch.Tensor = v.repeat_interleave(repeat, dim=-3)
+        attn: torch.Tensor = F.scaled_dot_product_attention(
+            q, k_rep, v_rep, scale=module.scale_value
+        )
+        manual: torch.Tensor = attn.transpose(-3, -2).reshape(2, 5, D_MODEL)
+        manual = x + module.atten_out_proj(manual)
+        manual = manual + module.ffn(module.attn_out_norm(manual))
+    assert torch.allclose(out, manual, atol=1e-5)
+
+
+def test_cross_attention_accepts_additive_float_mask() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    additive: torch.Tensor = torch.zeros(2, 1, 1, 9)
+    additive[..., 4:] = float("-inf")
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=additive)
+
+    assert out.shape == (2, 5, D_MODEL)
+    assert torch.isfinite(out).all()
+
+
+def test_cross_attention_batch_one_mask_broadcasts() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_b1: torch.Tensor = torch.zeros(1, 1, 1, 9, dtype=torch.bool)
+    mask_b1[..., :4] = True
+    mask_b2: torch.Tensor = mask_b1.expand(2, -1, -1, -1)
+
+    out_b1: torch.Tensor = module(x, x_kv, attn_mask=mask_b1)
+    out_b2: torch.Tensor = module(x, x_kv, attn_mask=mask_b2)
+
+    assert torch.allclose(out_b1, out_b2, atol=1e-6)
+
+
+def test_cross_attention_supports_arbitrary_lead_dims_without_mask() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 3, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 3, 9, D_MODEL)
+
+    out: torch.Tensor = module(x, x_kv)
+
+    assert out.shape == (2, 3, 5, D_MODEL)
+
+
+# ---------------------------------------------------------------------------
+# attn_mask 通用形状：[*lead_dims, a, b, n_tokens_kv]
+#   - 最后一维 = n_tokens_kv（key/value 的 token 数）
+#   - a 可为 1 / n_kv_head / n_head / Lq（省略即 1）；n_kv_head 维自动展开到 n_head
+#   - b 可为 1 / Lq
+#   - lead_dims 可为任意前缀，允许广播（例如 batch=1）
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_attn_mask_accepts_lead_dims_a_b_kv_shape() -> None:
+    # [B, n_kv_head, Lq, Lkv] -> head 维 n_kv_head 展开到 n_head
+    x: torch.Tensor = torch.randn(2, 3, 5, D_MODEL)
+    mask: torch.Tensor = torch.zeros(2, 3, 2, 5, 9, dtype=torch.bool)
+    mask[..., :4] = True
+
+    prepared: torch.Tensor = CrossAttentionFast._prepare_attn_mask(
+        mask, x, 9, n_head=N_HEAD, n_kv_head=2
+    )
+
+    assert prepared.shape == (2, 3, N_HEAD, 5, 9)
+    assert prepared.dtype == torch.bool
+    # 每个 kv head 组（2 个 q head）共享同一 mask
+    assert torch.equal(prepared[:, :, 0], mask[:, :, 0])
+    assert torch.equal(prepared[:, :, 1], mask[:, :, 0])
+    assert torch.equal(prepared[:, :, 2], mask[:, :, 1])
+    assert torch.equal(prepared[:, :, 3], mask[:, :, 1])
+
+
+def test_cross_attention_accepts_per_kv_head_mask() -> None:
+    # n_head=4, n_kv_head=2：mask [B, n_kv_head, Lq, Lkv]，第 1 个 kv head 屏蔽后 5 个 token
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=2, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_kv: torch.Tensor = torch.ones(2, 2, 5, 9, dtype=torch.bool)
+    mask_kv[:, 1, :, 4:] = False
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=mask_kv)
+    expected: torch.Tensor = module(
+        x, x_kv, attn_mask=mask_kv.repeat_interleave(N_HEAD // 2, dim=1)
+    )
+
+    assert out.shape == (2, 5, D_MODEL)
+    assert torch.allclose(out, expected, atol=1e-6)
+
+
+def test_cross_attention_per_kv_head_mask_actually_masks() -> None:
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=2, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_kv: torch.Tensor = torch.ones(2, 2, 5, 9, dtype=torch.bool)
+    mask_kv[:, :, :, 4:] = False
+
+    baseline: torch.Tensor = module(x, x_kv, attn_mask=mask_kv)
+    x_kv_changed: torch.Tensor = x_kv.clone()
+    x_kv_changed[:, 4:] += 100.0
+    out: torch.Tensor = module(x, x_kv_changed, attn_mask=mask_kv)
+
+    assert torch.allclose(out, baseline, atol=1e-5)
+
+
+def test_cross_attention_accepts_mask_with_lead_dims() -> None:
+    # x: [B, T, Lq, D]，mask: [B, T, a, b, Lkv]
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 3, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 3, 9, D_MODEL)
+    mask: torch.Tensor = torch.ones(2, 3, 1, 5, 9, dtype=torch.bool)
+    mask[..., 4:] = False
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=mask)
+    baseline: torch.Tensor = module(x, x_kv)
+    x_kv_changed: torch.Tensor = x_kv.clone()
+    x_kv_changed[..., 4:, :] += 100.0
+    out_changed: torch.Tensor = module(x, x_kv_changed, attn_mask=mask)
+
+    assert out.shape == (2, 3, 5, D_MODEL)
+    assert torch.allclose(out_changed, out, atol=1e-5)
+    assert not torch.allclose(out, baseline, atol=1e-5)
+
+
+def test_cross_attention_accepts_broadcast_lead_dims_mask() -> None:
+    # x: [B, T, Lq, D]，mask 只带 batch 维（[B, 1, 1, Lkv]）或完全不带（[Lq, Lkv]）
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=N_HEAD, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 3, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 3, 9, D_MODEL)
+    mask_full: torch.Tensor = torch.ones(2, 1, 1, 9, dtype=torch.bool)
+    mask_full[..., 4:] = False
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=mask_full)
+
+    assert out.shape == (2, 3, 5, D_MODEL)
+
+
+def test_cross_attention_accepts_single_head_mask_for_gqa() -> None:
+    # head 维为 1 的 mask 对所有 kv head 生效
+    module = CrossAttentionFast(
+        d_model=D_MODEL, n_head=N_HEAD, n_kv_head=2, drop_out=0.0
+    ).eval()
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    x_kv: torch.Tensor = torch.randn(2, 9, D_MODEL)
+    mask_1: torch.Tensor = torch.ones(2, 1, 5, 9, dtype=torch.bool)
+    mask_1[:, :, :, 4:] = False
+
+    out: torch.Tensor = module(x, x_kv, attn_mask=mask_1)
+
+    assert out.shape == (2, 5, D_MODEL)
+    assert torch.isfinite(out).all()
+
+
+def test_prepare_attn_mask_rejects_bad_head_dim() -> None:
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(2, 3, 5, 9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="attn_mask head"):
+        CrossAttentionFast._prepare_attn_mask(
+            mask, x, 9, n_head=N_HEAD, n_kv_head=2
+        )
+
+
+def test_prepare_attn_mask_rejects_bad_query_dim() -> None:
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(2, 1, 4, 9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="attn_mask query"):
+        CrossAttentionFast._prepare_attn_mask(
+            mask, x, 9, n_head=N_HEAD, n_kv_head=N_HEAD
+        )
+
+
+def test_prepare_attn_mask_rejects_too_few_dims() -> None:
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="attn_mask"):
+        CrossAttentionFast._prepare_attn_mask(
+            mask, x, 9, n_head=N_HEAD, n_kv_head=N_HEAD
+        )
+
+
+def test_prepare_attn_mask_accepts_2d_query_mask_without_batch() -> None:
+    # x: [B, Lq, D]，mask: [Lq, Lkv]（首维 != batch 且 == Lq）-> [1, 1, Lq, Lkv]
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(5, 9, dtype=torch.bool)
+
+    prepared: torch.Tensor = CrossAttentionFast._prepare_attn_mask(
+        mask, x, 9, n_head=N_HEAD, n_kv_head=N_HEAD
+    )
+
+    assert prepared.shape == (1, 1, 5, 9)
+
+
+def test_prepare_attn_mask_rejects_too_many_dims() -> None:
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(2, 3, 4, 5, 9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="a, b, n_tokens_kv"):
+        CrossAttentionFast._prepare_attn_mask(
+            mask, x, 9, n_head=N_HEAD, n_kv_head=N_HEAD
+        )
+
+
+def test_prepare_attn_mask_rejects_non_batch_lead_mismatch() -> None:
+    # x: [B, T, Lq, D]，mask lead 维 T 不匹配
+    x: torch.Tensor = torch.randn(2, 3, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(2, 4, 1, 5, 9, dtype=torch.bool)
+
+    with pytest.raises(ValueError, match="lead dim 1"):
+        CrossAttentionFast._prepare_attn_mask(
+            mask, x, 9, n_head=N_HEAD, n_kv_head=N_HEAD
+        )
+
+
+def test_prepare_attn_mask_without_head_info_skips_head_check() -> None:
+    x: torch.Tensor = torch.randn(2, 5, D_MODEL)
+    mask: torch.Tensor = torch.ones(2, 1, 1, 9, dtype=torch.bool)
+
+    prepared: torch.Tensor = CrossAttentionFast._prepare_attn_mask(mask, x, 9)
+
+    assert prepared.shape == (2, 1, 1, 9)
