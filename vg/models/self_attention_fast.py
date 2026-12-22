@@ -153,24 +153,51 @@ class SelfAttentionFast(AttentionBase):
         # 惰性创建 / 复用 rolling cache；形状或 dtype 变化时重建
         cache: RollingKVCache = self._ensure_cache(k)
         had_history: bool = cache.length > 0
+        # append k,v into cache
         cache.append(k, v)
         k, v = cache.get()
+        # kv_len is old kv_len + len(current k)
         kv_len = k.shape[-2]
 
+        # ------------------------------------------------------------------
+        # 选择 causal 方式：SDPA 的 is_causal=True 是「左上角对齐」的三角 mask，
+        # 只在 q_len == kv_len（prefill）时等价于标准 causal；
+        # 一旦 kv_len > q_len（decode，cache 里有历史），必须自己控制。
+        #
+        #   is_causal | 场景              | is_causal 参数 | attn_mask
+        #   ----------+-------------------+----------------+-----------------------
+        #   False     | 任意              | False          | None（全部可见）
+        #   True      | prefill (无历史)  | True           | None（SDPA 三角）
+        #   True      | 单 token decode   | False          | None（q 看全部 cache）
+        #   True      | 多 token decode   | False          | _decode_causal_mask()
+        #
+        # 多 token decode 的 mask（例：历史 4 个 token，本次新 chunk 2 个 token，
+        # kv_len = 6, n_tokens = 2；行 = q 位置 i，列 = kv 位置）：
+        #
+        #   kv_pos:  0  1  2  3 | 4  5
+        #            └── 历史 ──┘ └ 新 chunk ┘
+        #   q0 (i=0): 1  1  1  1 | 1  0    ← 可看 0..(kv_len-n_tokens)+0 = 0..4
+        #   q1 (i=1): 1  1  1  1 | 1  1    ← 可看 0..(kv_len-n_tokens)+1 = 0..5
+        #
+        # 1 = 保留（True），0 = 屏蔽（False）；公式：kv_pos <= (kv_len - n_tokens) + i
+        # 缓存回绕后 kv 里是「最近 capacity 个 token」，最后 n_tokens 个仍是本次
+        # chunk，所以同一公式依然成立。
+        # ------------------------------------------------------------------
         attn_mask: torch.Tensor | None = None
         if not self.is_causal:
             # 非 causal：每个 query 看全部 cache（历史 + 本次 chunk）
             is_causal = False
         elif not had_history:
-            # causal prefill：只有本次的 token，直接用 SDPA 的 is_causal
+            # causal prefill：只有本次的 token（q_len == kv_len），直接用 SDPA 的 is_causal
             is_causal = True
         elif n_tokens == 1:
             # causal 单 token decode：q 看全部 cache；SDPA 的 is_causal 按左上角
             # 对齐的三角 mask 会只看第 0 个 kv，所以这里关掉
             is_causal = False
         else:
-            # causal 多 token decode：显式 causal mask，q 位置 i 允许看 kv 的
-            # [0, (kv_len - n_tokens) + i]
+            # causal 多 token decode：q 在序列中的绝对位置是
+            # (kv_len - n_tokens) + i，不能直接用左上角对齐的 is_causal；
+            # 显式构造 mask，让 q 位置 i 允许看 kv 的 [0, (kv_len - n_tokens) + i]。
             attn_mask = self._decode_causal_mask(k, n_tokens, kv_len)
             is_causal = False
 
