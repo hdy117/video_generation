@@ -21,6 +21,9 @@ REPO_CONFIGS: tuple[tuple[Path, type], ...] = (
     (Path("configs/latent_cache.json"), pb.LatentCacheConfig),
     (Path("configs/model_dit.json"), pb.ModelConfig),
     (Path("configs/train_dit.json"), pb.TrainingConfig),
+    (Path("configs/model_dit_smoke.json"), pb.ModelConfig),
+    (Path("configs/train_dit_smoke.json"), pb.TrainingConfig),
+    (Path("configs/train_dit_overfit.json"), pb.TrainingConfig),
 )
 
 

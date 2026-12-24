@@ -122,6 +122,79 @@ def _train_dit() -> pb.TrainingConfig:
     return message
 
 
+def _model_dit_smoke() -> pb.ModelConfig:
+    """DiT smoke 配置：小模型（dim=64, 2 layers, 2 heads），用于跑通训练/评估链路。"""
+    message: pb.ModelConfig = pb.ModelConfig()
+    message.in_channels = 16
+    message.patch_size_t = 1
+    message.patch_size_h = 2
+    message.patch_size_w = 2
+    message.dim = 64
+    message.num_layers = 2
+    message.num_heads = 2
+    message.mlp_ratio = 2.0
+    message.dropout = 0.0
+    message.latent_frames = 13
+    message.latent_height = 15
+    message.latent_width = 20
+    message.pad_to_patch_multiple = True
+    message.text_dim = 512
+    message.text_max_length = 77
+    return message
+
+
+def _train_dit_smoke() -> pb.TrainingConfig:
+    """DiT smoke 训练配置：8 条样本、4 步、小 batch，输出到 outputs/smoke_dit。"""
+    message: pb.TrainingConfig = pb.TrainingConfig()
+    message.run_name = "smoke_dit"
+    message.output_dir = "outputs/smoke_dit"
+    message.data_dir = "data/latents/ucf101_51va"
+    message.model_config = "configs/model_dit_smoke.json"
+    message.seed = 0
+    message.batch_size = 2
+    message.steps = 4
+    message.learning_rate = 3e-4
+    message.beta1 = 0.9
+    message.beta2 = 0.95
+    message.weight_decay = 0.01
+    message.warmup_steps = 1
+    message.lr_schedule = pb.cosine
+    message.grad_clip = 1.0
+    message.precision = pb.bf16
+    message.ema_decay = 0.99
+    message.checkpoint_every = 2
+    message.sample_every = 0
+    message.prompt_dropout = 0.1
+    message.device = "cuda"
+    return message
+
+
+def _train_dit_overfit() -> pb.TrainingConfig:
+    """DiT overfit 配置：真实模型 + 前 8 条 clip，2000 步（M4 gate）。"""
+    message: pb.TrainingConfig = pb.TrainingConfig()
+    message.run_name = "dit_overfit"
+    message.output_dir = "outputs/dit_overfit"
+    message.data_dir = "data/latents/ucf101_51va"
+    message.model_config = "configs/model_dit.json"
+    message.seed = 0
+    message.batch_size = 8
+    message.steps = 2000
+    message.learning_rate = 3e-4
+    message.beta1 = 0.9
+    message.beta2 = 0.95
+    message.weight_decay = 0.01
+    message.warmup_steps = 100
+    message.lr_schedule = pb.cosine
+    message.grad_clip = 1.0
+    message.precision = pb.bf16
+    message.ema_decay = 0.999
+    message.checkpoint_every = 500
+    message.sample_every = 0
+    message.prompt_dropout = 0.1
+    message.device = "cuda"
+    return message
+
+
 # 配置名（即 configs/{name}.json）-> proto 消息构造器
 CONFIG_BUILDERS: dict[str, Callable[[], Message]] = {
     "data_ucf101_51va": _data_ucf101_51va,
@@ -129,6 +202,9 @@ CONFIG_BUILDERS: dict[str, Callable[[], Message]] = {
     "latent_cache": _latent_cache,
     "model_dit": _model_dit,
     "train_dit": _train_dit,
+    "model_dit_smoke": _model_dit_smoke,
+    "train_dit_smoke": _train_dit_smoke,
+    "train_dit_overfit": _train_dit_overfit,
 }
 
 

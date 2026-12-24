@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
 from vg.config import (
     ClipTextConfig,
     DataConfig,
     DatasetConfig,
     LatentCacheConfig,
+    ModelConfig,
+    TrainingConfig,
     WanVaeConfig,
 )
 from vg.data.captions import CaptionBank
@@ -20,12 +29,22 @@ from vg.data.preprocess import ClipPreprocessor
 from vg.data.report import MetaWriter
 from vg.data.scanner import DatasetScanner
 from vg.data.selection import DurationSelector
+from vg.data.dataset import LatentDataset
+from vg.models.clip_image_encoder import ClipImageEncoder
 from vg.models.clip_text_encoder import ClipTextEncoder
+from vg.models.dit import DiT
+from vg.models.flow import RectifiedFlow
 from vg.models.wan_vae import (
     WanVaeAdapter,
     load_wan_vae_module,
     resolve_dtype,
 )
+from vg.sampling.euler import EulerSampler
+from vg.sampling.periodic import PeriodicSampler
+from vg.training.dit_trainer import DiTTrainer
+from vg.training.ema import EMA
+from vg.utils.checkpoint import TorchCheckpointStore
+from vg.utils.metrics import CsvMetricsLogger
 from vg.utils.preview import DataPreviewWriter
 from vg.utils.video_io import AvVideoReader
 
@@ -125,3 +144,135 @@ def build_data_preprocessor(config: DataConfig) -> PreprocessPipeline:
             caption_bank=captions,
         ),
     )
+
+
+def build_dit(config: ModelConfig) -> DiT:
+    """按 ModelConfig 构造 DiT（patchify + adaLN-Zero blocks + unpatchify）。"""
+    return DiT(config)
+
+
+def build_flow() -> RectifiedFlow:
+    """构造 rectified flow 工具（插值 / velocity target / MSE loss）。"""
+    return RectifiedFlow()
+
+
+def build_dit_optimizer(
+    model: nn.Module, config: TrainingConfig
+) -> torch.optim.AdamW:
+    """AdamW 优化器（betas / weight_decay 来自训练配置）。"""
+    return torch.optim.AdamW(
+        model.parameters(),
+        lr=config.learning_rate,
+        betas=(config.beta1, config.beta2),
+        weight_decay=config.weight_decay,
+    )
+
+
+def build_dit_scheduler(
+    optimizer: torch.optim.Optimizer, config: TrainingConfig
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """LR 调度：linear warmup（warmup_steps）后按 cosine / constant。"""
+    warmup: int = max(1, int(config.warmup_steps))
+    total: int = max(1, int(config.steps))
+
+    def lr_lambda(step: int) -> float:
+        # step 从 0 开始（PyTorch LambdaLR 在第一次 optimizer.step 后调用）
+        if step < warmup:
+            return float(step + 1) / float(warmup)
+        if config.lr_schedule == "constant":
+            return 1.0
+        progress: float = float(step - warmup) / float(max(1, total - warmup))
+        progress = min(max(progress, 0.0), 1.0)
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def build_latent_dataset(
+    data_dir: Path,
+    split: str = "train",
+    *,
+    prompt_dropout: float = 0.0,
+    seed: int = 0,
+    max_items: int | None = None,
+    indices: Sequence[int] | None = None,
+) -> LatentDataset:
+    """构造只读 latent/text cache 的数据集。"""
+    return LatentDataset(
+        data_dir=data_dir,
+        split=split,
+        prompt_dropout=prompt_dropout,
+        seed=seed,
+        max_items=max_items,
+        indices=indices,
+    )
+
+
+def build_dit_trainer(
+    config: TrainingConfig,
+    model_config: ModelConfig,
+    dataset: LatentDataset,
+    device: torch.device,
+    *,
+    wan_vae_config: WanVaeConfig | None = None,
+    sample_class_indices: Sequence[int] = (0, 6, 33, 45),
+    sample_steps: int = 25,
+    guidance_scale: float = 4.0,
+) -> DiTTrainer:
+    """按训练配置装配 DiTTrainer（model / optimizer / scheduler / EMA / flow / logger / checkpoint）。
+
+    当 config.sample_every > 0 且提供 wan_vae_config 时，注入 PeriodicSampler：
+    每 sample_every 步用固定 prompt 采样并写 outputs/{run}/samples/step_*/。
+    """
+    model: DiT = build_dit(model_config).to(device)
+    optimizer = build_dit_optimizer(model, config)
+    scheduler = build_dit_scheduler(optimizer, config)
+    ema: EMA = EMA(model, decay=config.ema_decay)
+    flow: RectifiedFlow = build_flow()
+    output_dir: Path = Path(config.output_dir)
+    metrics_logger: CsvMetricsLogger = CsvMetricsLogger(output_dir / "metrics.csv")
+    checkpoint: TorchCheckpointStore = TorchCheckpointStore(
+        output_dir / "checkpoints"
+    )
+    on_sample: PeriodicSampler | None = None
+    if config.sample_every > 0 and wan_vae_config is not None:
+        on_sample = PeriodicSampler(
+            model=model,
+            sampler=build_euler_sampler(
+                num_steps=sample_steps, guidance_scale=guidance_scale
+            ),
+            text_cache=dataset.text_cache,
+            output_dir=output_dir / "samples",
+            vae_factory=lambda: build_wan_vae(wan_vae_config),
+            class_indices=sample_class_indices,
+            seed=config.seed,
+            device=device,
+        )
+    return DiTTrainer(
+        config=config,
+        model_config=model_config,
+        model=model,
+        dataset=dataset,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        ema=ema,
+        flow=flow,
+        logger=metrics_logger,
+        checkpoint=checkpoint,
+        device=device,
+        on_sample=on_sample,
+    )
+
+
+def build_euler_sampler(
+    num_steps: int = 25, guidance_scale: float = 4.0
+) -> EulerSampler:
+    """构造 Euler ODE 采样器。"""
+    return EulerSampler(num_steps=num_steps, guidance_scale=guidance_scale)
+
+
+def build_clip_image_encoder(
+    model_dir: Path, *, device: str = "cuda", dtype: torch.dtype = torch.bfloat16
+) -> ClipImageEncoder:
+    """构造 frozen CLIP 图像/文本 encoder（评估 CLIPScore 用）。"""
+    return ClipImageEncoder(model_dir, device=device, dtype=dtype)

@@ -195,6 +195,6 @@ python scripts/export_clips.py     --config configs/data_ucf101_51va.json   # �
 ## 7. 对后续阶段的关键含义
 
 - 训练输入：`[B, 50, 120, 160, 3]` uint8 → 需按训练约定转 float / 归一化到 `[-1, 1]`；T-H-W-C 布局，而 VAE/DiT 的 tensor 契约是 `[B, C, T, H, W]`，dataset 层需 transpose 并归一化。（现已离线完成：`docs/02-latent-cache.md`）
-- **Wan2.1 VAE 已是 frozen 组件**（2026-12-21）：数据 50 帧编码前裁成 49 帧（`T = 4k + 1` 硬约束，adapter 会校验）；输出 latent 为 `[B, 16, 13, 15, 20]` fp16，存于 `data/latents/ucf101_51va/latents_{train,test}.npy`。2×2 patch **不整除 H=15**，DiT patch/token 方案与最终配置仍需重算并用 `scripts/bench.py` 验证（`AGENTS.md` §3 顶部说明）。
+- **Wan2.1 VAE 已是 frozen 组件**（2026-12-21）：数据 50 帧编码前裁成 49 帧（`T = 4k + 1` 硬约束，adapter 会校验）；输出 latent 为 `[B, 16, 13, 15, 20]` fp16，存于 `data/latents/ucf101_51va/latents_{train,test}.npy`。2×2 patch **不整除 H=15**，DiT patch/token 方案与最终配置仍需重算并用 `scripts/bench.py` 验证（`README.md` §3 顶部说明）。
 - 文本条件：51 类 × 7 条 prompt 已固定在 `captions.json`，并已离线编码为 `text_embeds.npy [358, 77, 512]` fp16 + `text_mask.npy` + `text_index.json`（最后一行 357 为空 prompt，供 CFG）；训练时可按类名索引；需处理 `CliffDiving` 无训练样本、`BasketballDunk` 无 test 样本。
 - 时长过滤丢弃了约 34% 的原始 clip；`meta.json` 保留了全部丢弃行的时长直方图与 0 条失败记录，可作为数据审计依据。

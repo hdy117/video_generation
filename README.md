@@ -1,6 +1,6 @@
-# AGENTS.md — video_generation
+# README.md — video_generation
 
-> 项目级 agent 指令。通用风格（中文 prose、English technical terms、图内英文）继承自全局 AGENTS.md；本文件写项目特定约束。
+> 项目说明与约束（原 AGENTS.md 重命名而来）。通用风格（中文 prose、English technical terms、图内英文）继承自全局 AGENTS.md；本文件写项目特定约束与使用说明。
 
 ## 0. 项目是什么
 
@@ -8,7 +8,7 @@
 
 - 硬件：单卡 RTX 5080 **Laptop**，16,303 MiB VRAM，`sm_120`，130 W 功耗墙。
 - 软件：Python 3.12，PyTorch 2.13.0+cu130，torchvision 0.28，transformers 5.14，ffmpeg 8.0.1。
-- 当前阶段：数据预处理已实现；VAE 固定为 frozen Wan2.1 VAE（`WanVaeAdapter`）且 CLIP 文本编码器（`ClipTextEncoder`）已接入；离线 latent/text cache 已完成；配置由 proto schema 约束（JSON + `vg_config_pb2`）；DiT/训练阶段尚未开始（见 `docs/plan.md`）。
+- 当前阶段：数据预处理已实现；VAE 固定为 frozen Wan2.1 VAE（`WanVaeAdapter`）且 CLIP 文本编码器（`ClipTextEncoder`）已接入；离线 latent/text cache 已完成；配置由 proto schema 约束（JSON + `vg_config_pb2`）；注意力基础模块已实现（`AttentionBase` / `SelfAttentionFast` / `CrossAttentionFast` / `RollingKVCache`，含教学文档 `vg/models/attention_guide.md`）；DiT block / 训练阶段尚未开始（见 `docs/plan.md`）。
 
 ## 1. 不可违反的约束
 
@@ -207,11 +207,21 @@ trainer.fit()
 
 **日志：** 统一用 `from vg.utils import get_logger; log = get_logger(__name__)`（loguru，stderr，默认 INFO，环境变量 `VG_LOG_LEVEL=DEBUG` 可调）。
 
+### 3.2 注意力模块约定（`vg/models/`）
+
+- `AttentionBase`（`attention_base.py`）：`SelfAttentionFast` / `CrossAttentionFast` 的共享底座（`x_norm`、`q/k/v_proj`、`atten_out_proj`、`attn_out_norm`、`ffn`）。输入 `[..., L, d_model]`（至少 3 维，最后一维 = `d_model`），输出同 shape；支持任意 lead dims、GQA/MQA（`n_kv_head` 必须整除 `n_head`，`<= 0` 回退为 `n_head`）。
+- `SelfAttentionFast`（`self_attention_fast.py`）：Q/K/V 都来自 `x`；`forward(x)` 训练用（支持 `is_causal`），`inference(x)` 推理用（`@torch.no_grad()`，`max_kv_cache > 0` 时接入 `RollingKVCache`）。causal decode 分支：prefill 用 `is_causal=True`，单 token decode 用 `is_causal=False`，多 token decode 用显式 `_decode_causal_mask`（`kv_pos <= (kv_len - n_tokens) + i`）；`reset_cache()` 清空。
+- `CrossAttentionFast`（`cross_attention_fast.py`）：Q 来自 `x`，K/V 来自 `x_kv`（独立 `kv_norm`）；没有 `is_causal` 概念（`_attn_block_` 不接收 `is_causal`，SDPA 恒 `False`），不使用 rolling cache（`x_kv` 固定；`max_kv_cache` 参数仅继承保留）。`attn_mask` 支持通用 `[..., a, b, n_tokens_kv]`：`a` = head 维（`1` / `n_kv_head` / `n_head`，`n_kv_head` 自动 `repeat_interleave` 到 `n_head`），`b` = query 维（`1` / `Lq`），lead dims 可广播；简写 `[*lead, b, kv]` / `[*lead, kv]` / `[b, kv]` / `[kv]`；整型（uint8）转 bool、浮点视为 additive、device 自动对齐；输出秩 = `x.ndim + 1`。
+- adaLN 独立模块（`adaln.py`，**不改 attention 模块**）：`modulate(x, shift, scale)` 实现 `x * (1 + scale) + shift`；`AdaLNModulation(d_model, n_mod=9, zero_init=True)` 把 `cond [B, d_model]` 映射成 9 个 `[B, 1, d_model]`（最后一层零初始化）；`AdaLNSelfAttention` / `AdaLNCrossAttention` 组合并复用 `SelfAttentionFast` / `CrossAttentionFast` 的投影、GQA、mask 校验（`x_norm` 置为 Identity、用无仿射 `norm` + `modulate` 代替、释放内部 FFN）；`AdaLNFFN` 是 adaLN 调制的 FFN（`modulate(LayerNorm(x)) → Linear → GELU → Linear`，残差乘 gate）。
+- `DiTBlock`（`dit_block.py`）：adaLN-Zero 调制的 `self-attn → cross-attn → FFN`。`x [B, N, d_model]`、`cond [B, d_model]`（时间步 embedding）、`context [B, Lkv, d_model]`（文本）、可选 `attn_mask` → `[B, N, d_model]`；`adaLN_modulation` 把 cond 映射成 9 路 `shift/scale/gate`（每子层 3 路），零初始化（初始 block 为恒等映射）。
+- `RollingKVCache`（`rolling_cache.py`）：预分配环形 buffer `[*lead_dims, n_head, capacity, head_dim]`（non-persistent `register_buffer`），`index_copy_` 写入 + 写指针 / `torch.roll` 读出时间序，无 `cat`；`append(k, v)` / `get()` / `reset()`。
+- 教学文档：`vg/models/attention_guide.md`（self/cross attention 原理、例子、对比、mask 形状、本代码实现对照、FAQ）；`docs/adaln_guide.html`（adaLN 教学页）。
+- 测试：`tests/test_transformer_fast.py`（Self/Cross attention 的 shape、causal、GQA、mask、KV cache）、`tests/test_rolling_cache.py`、`tests/test_adaln.py`（adaLN 组件）、`tests/test_dit_block.py`（DiTBlock）；上述模块分支覆盖率保持 100%。
+
 ## 4. 仓库结构
 
 ```text
 video_generation/
-├── AGENTS.md
 ├── README.md
 ├── docs/
 │   ├── design.md
@@ -228,7 +238,9 @@ video_generation/
 │   ├── wan_vae.json
 │   ├── latent_cache.json
 │   ├── model_dit.json          # DiT model config
-│   └── train_dit.json          # DiT training config
+│   ├── train_dit.json          # DiT training config
+│   ├── model_dit_smoke.json    # 小模型（dim=64, 2 layers）smoke 配置
+│   └── train_dit_smoke.json    # 4 步 smoke 训练配置
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
@@ -250,10 +262,19 @@ video_generation/
 │   ├── models/                 # implementations
 │   │   ├── wan_vae.py
 │   │   ├── clip_text_encoder.py
-│   │   ├── dit.py
-│   │   └── flow.py
+│   │   ├── attention_base.py   # AttentionBase（注意力共享底座）
+│   │   ├── self_attention_fast.py
+│   │   ├── cross_attention_fast.py
+│   │   ├── rolling_cache.py    # RollingKVCache
+│   │   ├── adaln.py            # adaLN 独立模块（modulate / AdaLN*）
+│   │   ├── attention_guide.md  # self/cross attention 教学文档
+│   │   ├── dit_block.py        # DiTBlock（adaLN-Zero 调制）
+│   │   ├── dit.py              # DiT（patchify + blocks + unpatchify）
+│   │   ├── flow.py             # RectifiedFlow（插值 / velocity / MSE）
+│   │   └── clip_image_encoder.py  # frozen CLIP 图像/文本（CLIPScore）
 │   ├── data/
-│   │   ├── dataset.py
+│   │   ├── dataset.py          # LatentDataset（memmap + text cache）
+│   │   ├── text_cache.py       # TextCache（text_embeds/mask/index）
 │   │   ├── latent_cache.py
 │   │   ├── preprocess.py
 │   │   └── captions.py
@@ -262,7 +283,8 @@ video_generation/
 │   │   └── vg_config_pb2.pyi
 │   ├── training/
 │   │   ├── trainer.py          # BaseTrainer (template method)
-│   │   ├── dit_trainer.py
+│   │   ├── dit_trainer.py      # DiTTrainer（flow loss + EMA + checkpoint/resume）
+│   │   ├── evaluator.py        # DiTEvaluator（flow loss + 采样 + CLIPScore）
 │   │   └── ema.py
 │   ├── sampling/
 │   │   ├── euler.py
@@ -276,13 +298,21 @@ video_generation/
 │       ├── memmap_writer.py
 │       ├── dtypes.py
 │       ├── logging.py          # get_logger (loguru)
-│       ├── checkpoint.py
-│       └── seed.py
-├── tests/                      # 128 个测试（python -m pytest tests/ -q）
+│       ├── metrics.py          # CsvMetricsLogger / psnr / ssim
+│       ├── checkpoint.py       # TorchCheckpointStore
+│       └── seed.py             # seed_everything
+├── tests/                      # 320 个测试（python -m pytest tests/ -q）
 │   ├── test_config*.py         # JSON/proto 配置校验、互转、生成一致性
 │   ├── test_wan_vae.py / test_clip_text_encoder.py / test_latent_cache.py
+│   ├── test_transformer_fast.py / test_rolling_cache.py   # 注意力模块
+│   ├── test_adaln.py           # adaLN 独立模块
+│   ├── test_dit_block.py       # DiTBlock（adaLN-Zero）
+│   ├── test_shapes.py / test_flow.py   # DiT shape 契约 / flow matching
+│   ├── test_sampling.py        # EulerSampler / CFG
+│   ├── test_data.py            # TextCache / LatentDataset
+│   ├── test_trainer.py         # DiTTrainer / EMA / evaluator / metrics
+│   ├── fakes.py                # FakeMetricsLogger / FakeCheckpointStore
 │   ├── test_pipeline.py / test_preprocess.py / ...
-│   └── test_shapes.py / test_flow.py（DiT 阶段待补）
 ├── data/                       # gitignored
 └── outputs/                    # gitignored
 ```
@@ -300,12 +330,13 @@ python scripts/preprocess.py --config configs/data_ucf101_51va.json
 python scripts/cache_latents.py --config configs/latent_cache.json
 
 # 训练
-python scripts/bench.py --config configs/wan_vae.json
 python scripts/train_dit.py --config configs/train_dit.json
+# smoke（小模型 4 步，只取前 8 条样本，输出 outputs/smoke_dit/）
+PYTHONPATH=. python scripts/train_dit.py --config configs/train_dit_smoke.json --max-items 8
 
-# 采样 / 评估
-python scripts/sample.py --config configs/train_dit.json --prompt "a person playing the cello" --seed 0
-python scripts/evaluate.py --config configs/train_dit.json
+# 评估（默认读 output_dir/checkpoints 下最新 checkpoint；写 eval_report.json + eval_samples/*.mp4）
+python scripts/evaluate.py --config configs/train_dit.json --classes 0,1
+PYTHONPATH=. python scripts/evaluate.py --config configs/train_dit_smoke.json --classes 0,1 --steps 4 --loss-batches 1 --seed 0
 
 # Config schema
 python scripts/gen_proto.py    # 改 proto/ 后重新生成 pb2 .py/.pyi
@@ -331,9 +362,9 @@ pytest tests/ -q
 
 ## 7. 当前状态与下一步
 
-- 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；DiT/训练阶段尚未开始。
-- 下一步：DiT + flow matching 训练（`configs/model_dit.json` + `configs/train_dit.json`，读 `data/latents/ucf101_51va/` 缓存）。
-- 待验证：DiT 实际 VRAM 与 step time（先跑 `scripts/bench.py --config configs/model_dit.json`）。
+- 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；adaLN 独立模块（`vg/models/adaln.py`）与 `DiTBlock`（adaLN-Zero）已实现；DiT 整体（`vg/models/dit.py`）、flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
+- 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。
+- 下一步：按 `README.md` §6 gate 做 8-clip overfit（`scripts/train_dit.py --config configs/train_dit.json --max-items 8`，需临时小 steps 配置），再做全量训练与 `scripts/sample.py`。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考

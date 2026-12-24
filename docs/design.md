@@ -524,8 +524,7 @@ flowchart LR
 
 ```text
 video_generation/
-├── AGENTS.md                       # 项目级 agent 指令与编码原则
-├── README.md                       # 安装、数据下载、训练、采样命令
+├── README.md                       # 项目说明、编码原则、安装/数据/训练/采样命令
 ├── docs/
 │   ├── design.md                   # 本设计文档
 │   ├── plan.md                     # 实现计划与验收
@@ -598,7 +597,7 @@ video_generation/
 └── outputs/                        # gitignore
 ```
 
-**架构约束：** `interfaces/` 只放 `Protocol` / `ABC`，不写实现；实现 import interfaces，反向不成立；依赖通过构造函数注入；构造统一走 `factory.py`；CLI 只做 `parse → build → run`。详见 `AGENTS.md` 第 2 节。
+**架构约束：** `interfaces/` 只放 `Protocol` / `ABC`，不写实现；实现 import interfaces，反向不成立；依赖通过构造函数注入；构造统一走 `factory.py`；CLI 只做 `parse → build → run`。详见 `README.md` 第 2 节。
 
 **依赖（在现有环境上新增）：**
 

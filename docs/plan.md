@@ -1,6 +1,6 @@
 # 实现计划 — 小型 Text-to-Video（v1）
 
-> 配套设计文档：`docs/design.md`。编码原则以根目录 `AGENTS.md` 为准：**Python、OOP、结构简洁、接口与实现分离**。
+> 配套设计文档：`docs/design.md`。编码原则以根目录 `README.md` 为准：**Python、OOP、结构简洁、接口与实现分离**。
 >
 > **2026-12-21 更新**：VAE 固定为 frozen Wan2.1 VAE（不再自训）；M2 VAE 训练 → VAE 适配；M3 latent cache 已实现并跑完。当前状态：M1 ✅、M2 ✅、M3 ✅；下一步 M4 DiT overfit。
 
@@ -106,7 +106,7 @@
 - [ ] README 完整命令链
 - [ ] Gate：干净环境按 README 可复现
 
-## 3. 编码架构约束（与 `AGENTS.md` 第 2 节一致）
+## 3. 编码架构约束（与 `README.md` 第 2 节一致）
 
 - [ ] 所有核心组件是 class；组合优于继承。
 - [ ] `interfaces/` 只放 `Protocol` / `ABC`，不写实现。
@@ -138,7 +138,7 @@
 - [ ] 所有命令按 README 顺序可跑通
 - [ ] 文档含公式、shape 表、训练曲线、样例
 - [ ] `data/`、`outputs/`、`ckpt/` 未被提交
-- [ ] 代码通过 `AGENTS.md` 第 2 节的 OOP / 接口分离检查
+- [ ] 代码通过 `README.md` 第 2 节的 OOP / 接口分离检查
 
 ## 6. 风险与应对
 

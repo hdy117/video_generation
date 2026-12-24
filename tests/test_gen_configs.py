@@ -15,6 +15,9 @@ EXPECTED_TYPES: dict[str, type] = {
     "latent_cache": pb.LatentCacheConfig,
     "model_dit": pb.ModelConfig,
     "train_dit": pb.TrainingConfig,
+    "model_dit_smoke": pb.ModelConfig,
+    "train_dit_smoke": pb.TrainingConfig,
+    "train_dit_overfit": pb.TrainingConfig,
 }
 
 
