@@ -22,8 +22,15 @@ from vg.sampling.euler import EulerSampler
 from vg.training.dit_trainer import DiTTrainer
 from vg.training.ema import EMA
 from vg.training.evaluator import DiTEvaluator
+from vg.experiment import validate_experiment_name
 from vg.utils.checkpoint import TorchCheckpointStore
-from vg.utils.metrics import CsvMetricsLogger, psnr, ssim
+from vg.utils.metrics import (
+    CompositeMetricsLogger,
+    CsvMetricsLogger,
+    TensorBoardMetricsLogger,
+    psnr,
+    ssim,
+)
 from fakes import FakeCheckpointStore, FakeMetricsLogger
 
 LATENT_SHAPE: tuple[int, ...] = (2, 2, 4, 4)
@@ -251,6 +258,43 @@ def test_csv_metrics_logger_writes_header_and_rows(tmp_path: Path) -> None:
     lines = path.read_text().strip().splitlines()
     assert lines[0] == "step,loss,lr"
     assert lines[1].startswith("1,") and lines[2].startswith("2,")
+
+
+def test_composite_and_tensorboard_metrics_logger(tmp_path: Path) -> None:
+    csv_path = tmp_path / "metrics.csv"
+    tb_dir = tmp_path / "tensorboard"
+    logger = CompositeMetricsLogger(
+        [CsvMetricsLogger(csv_path), TensorBoardMetricsLogger(tb_dir)]
+    )
+    logger.log(1, {"loss": 1.5, "lr": 1e-4})
+    logger.log(2, {"loss": 1.25, "lr": 2e-4})
+    logger.close()
+
+    lines = csv_path.read_text().strip().splitlines()
+    assert lines[0] == "step,loss,lr"
+    assert len(lines) == 3
+    event_files = list(tb_dir.glob("events.out.tfevents.*"))
+    assert len(event_files) == 1
+    assert event_files[0].stat().st_size > 0
+
+
+def test_experiment_name_validation() -> None:
+    valid = Path("experiments/exp_001_dit_custom_overfit_clip8_bs8_2k.json")
+    validate_experiment_name(
+        valid, Path("outputs/exp_001_dit_custom_overfit_clip8_bs8_2k")
+    )
+    with pytest.raises(ValueError, match="exp_"):
+        validate_experiment_name(
+            Path("experiments/baseline.json"), Path("outputs/exp_001_baseline")
+        )
+    with pytest.raises(ValueError, match="same as config"):
+        validate_experiment_name(
+            valid, Path("outputs/exp_002_other")
+        )
+    with pytest.raises(ValueError, match="under outputs"):
+        validate_experiment_name(
+            valid, Path("exp_001_dit_custom_overfit_clip8_bs8_2k")
+        )
 
 
 def test_psnr_and_ssim_identity_and_range() -> None:

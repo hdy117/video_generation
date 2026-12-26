@@ -33,6 +33,7 @@ from vg.data.dataset import LatentDataset
 from vg.models.clip_image_encoder import ClipImageEncoder
 from vg.models.clip_text_encoder import ClipTextEncoder
 from vg.models.dit import DiT
+from vg.models.dit_custom import DiTCustom
 from vg.models.flow import RectifiedFlow
 from vg.models.wan_vae import (
     WanVaeAdapter,
@@ -44,7 +45,11 @@ from vg.sampling.periodic import PeriodicSampler
 from vg.training.dit_trainer import DiTTrainer
 from vg.training.ema import EMA
 from vg.utils.checkpoint import TorchCheckpointStore
-from vg.utils.metrics import CsvMetricsLogger
+from vg.utils.metrics import (
+    CompositeMetricsLogger,
+    CsvMetricsLogger,
+    TensorBoardMetricsLogger,
+)
 from vg.utils.preview import DataPreviewWriter
 from vg.utils.video_io import AvVideoReader
 
@@ -151,6 +156,50 @@ def build_dit(config: ModelConfig) -> DiT:
     return DiT(config)
 
 
+def build_dit_custom(config: ModelConfig) -> DiTCustom:
+    """按 ModelConfig 构造 DiTCustom（3 分支 SDPA + 共享 FFN + 3D RoPE）。
+
+    DiTCustom 的 patch 几何固定为 Wan2.1 latent 的 16×13×15×20 / patch 1×2×2，
+    配置里其它几何参数直接报错，避免静默训练错形状。
+    """
+    if not float(config.mlp_ratio).is_integer():
+        raise ValueError(
+            f"DiTCustom requires integer mlp_ratio (ffn_factor), got {config.mlp_ratio}"
+        )
+    geometry: tuple[tuple[object, object, str], ...] = (
+        (config.in_channels, 16, "in_channels"),
+        (config.latent_frames, 13, "latent_frames"),
+        (config.latent_height, 15, "latent_height"),
+        (config.latent_width, 20, "latent_width"),
+        (
+            (config.patch_size_t, config.patch_size_h, config.patch_size_w),
+            (1, 2, 2),
+            "patch_size_t/h/w",
+        ),
+    )
+    for actual, expected, name in geometry:
+        if actual != expected:
+            raise ValueError(
+                f"DiTCustom requires {name}={expected}, got {actual}"
+            )
+    return DiTCustom(
+        d_model=config.dim,
+        n_head=config.num_heads,
+        n_layer=config.num_layers,
+        drop_out=config.dropout,
+        ffn_factor=int(config.mlp_ratio),
+    )
+
+
+def build_model(config: ModelConfig, arch: str = "dit") -> nn.Module:
+    """按架构名构造模型：'dit'（默认）或 'dit_custom'。"""
+    if arch == "dit":
+        return build_dit(config)
+    if arch == "dit_custom":
+        return build_dit_custom(config)
+    raise ValueError(f"unknown arch '{arch}'; expected 'dit' or 'dit_custom'")
+
+
 def build_flow() -> RectifiedFlow:
     """构造 rectified flow 工具（插值 / velocity target / MSE loss）。"""
     return RectifiedFlow()
@@ -218,19 +267,28 @@ def build_dit_trainer(
     sample_class_indices: Sequence[int] = (0, 6, 33, 45),
     sample_steps: int = 25,
     guidance_scale: float = 4.0,
+    arch: str = "dit",
 ) -> DiTTrainer:
     """按训练配置装配 DiTTrainer（model / optimizer / scheduler / EMA / flow / logger / checkpoint）。
+
+    arch: 'dit'（默认）或 'dit_custom'。
 
     当 config.sample_every > 0 且提供 wan_vae_config 时，注入 PeriodicSampler：
     每 sample_every 步用固定 prompt 采样并写 outputs/{run}/samples/step_*/。
     """
-    model: DiT = build_dit(model_config).to(device)
+    model: nn.Module = build_model(model_config, arch).to(device)
     optimizer = build_dit_optimizer(model, config)
     scheduler = build_dit_scheduler(optimizer, config)
     ema: EMA = EMA(model, decay=config.ema_decay)
     flow: RectifiedFlow = build_flow()
     output_dir: Path = Path(config.output_dir)
-    metrics_logger: CsvMetricsLogger = CsvMetricsLogger(output_dir / "metrics.csv")
+    # CSV + TensorBoard 双写（TensorBoard 曲线：output_dir/tensorboard）
+    metrics_logger: CompositeMetricsLogger = CompositeMetricsLogger(
+        [
+            CsvMetricsLogger(output_dir / "metrics.csv"),
+            TensorBoardMetricsLogger(output_dir / "tensorboard"),
+        ]
+    )
     checkpoint: TorchCheckpointStore = TorchCheckpointStore(
         output_dir / "checkpoints"
     )

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+from vg.interfaces.logger import MetricsLogger
 
 
 class CsvMetricsLogger:
@@ -52,6 +54,49 @@ class CsvMetricsLogger:
             self._file.close()
             self._file = None
             self._writer = None
+
+
+class TensorBoardMetricsLogger:
+    """把每步标量写入 TensorBoard event 文件（实现 MetricsLogger）。
+
+    查看：``tensorboard --logdir <log_dir>``。每个 metrics key 对应一个 scalar
+    tag（如 loss / grad_norm / lr / step_time_s / peak_vram_mb）。
+    """
+
+    def __init__(self, log_dir: Path) -> None:
+        from torch.utils.tensorboard import SummaryWriter
+
+        self._log_dir: Path = Path(log_dir)
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+        self._writer = SummaryWriter(log_dir=str(self._log_dir))
+
+    def log(self, step: int, metrics: Mapping[str, float]) -> None:
+        """写入一步的所有标量并 flush（避免训练中断时丢曲线）。"""
+        for key, value in metrics.items():
+            if isinstance(value, (int, float)):
+                self._writer.add_scalar(key, float(value), step)
+        self._writer.flush()
+
+    def close(self) -> None:
+        """关闭 SummaryWriter。"""
+        self._writer.close()
+
+
+class CompositeMetricsLogger:
+    """把同一份指标分发给多个 MetricsLogger（如 CSV + TensorBoard）。"""
+
+    def __init__(self, loggers: Sequence[MetricsLogger]) -> None:
+        self._loggers: list[MetricsLogger] = list(loggers)
+
+    def log(self, step: int, metrics: Mapping[str, float]) -> None:
+        """依次转发给底层 logger。"""
+        for logger in self._loggers:
+            logger.log(step, metrics)
+
+    def close(self) -> None:
+        """依次关闭底层 logger。"""
+        for logger in self._loggers:
+            logger.close()
 
 
 def psnr(pred: torch.Tensor, target: torch.Tensor, *, max_val: float = 1.0) -> float:

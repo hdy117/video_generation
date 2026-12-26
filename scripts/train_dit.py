@@ -41,6 +41,13 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="显式指定样本下标（逗号分隔），如 overfit gate 选 8 个不同类别",
     )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default="dit",
+        choices=("dit", "dit_custom"),
+        help="模型架构：dit（默认，adaLN-Zero）或 dit_custom（3 分支 SDPA + 共享 FFN + RoPE）",
+    )
     return parser.parse_args()
 
 
@@ -76,6 +83,7 @@ def main() -> None:
         dataset,
         device,
         wan_vae_config=wan_vae_config,
+        arch=args.arch,
     )
     report = trainer.fit()
 

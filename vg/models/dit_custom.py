@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 
+from vg.config_types import ModelConfig
 from vg.models.dit_block_custom import DiTBlockCustom, RotaryPositionEmbedding3D
 
 
@@ -8,7 +9,8 @@ class DiTCustom(nn.Module):
     """DiT：patchify → DiTBlockCustom × n_layer（3 分支 SDPA + 共享 FFN）→ unpatchify。
 
     x:         [B, 16, 13, 15, 20]       latent（Wan2.1 VAE 输出）
-    T:         [B] int/long              离散时间步索引（0..T_total-1）
+    T:         [B] float ∈ [0, 1]        连续时间步（rectified flow）或
+               [B] int/long              离散时间步索引（0..T_total-1）
     text:      [B, 77, 512]              CLIP 文本 embedding
     text_mask: [B, 77]                   1/True = 有效 token，0/False = padding
     ->         [B, 16, 13, 15, 20]       预测的 velocity（与输入同 shape）
@@ -23,7 +25,7 @@ class DiTCustom(nn.Module):
         self,
         d_model: int = 384,
         n_head: int = 8,
-        n_kv_head: int = 8,
+        n_kv_head: int | None = None,
         n_layer: int = 7,
         is_causal: bool = False,
         max_kv_cache: int = 0,
@@ -33,6 +35,19 @@ class DiTCustom(nn.Module):
     ):
         super().__init__()
 
+        # pre check
+        if n_head <= 0:
+            raise ValueError("n_head must be greater than 0")
+        if n_kv_head is None:
+            # 缺省 n_kv_head = n_head（与 AttentionBase 一致；避免 n_head=6 时默认 8 不整除）
+            n_kv_head = n_head
+        if n_kv_head <= 0:
+            raise ValueError("n_kv_head must be greater than 0")
+        if n_layer <= 0:
+            raise ValueError("n_layer must be greater than 0")
+        if d_model <= 0:
+            raise ValueError("d_model must be greater than 0")
+
         self.d_model: int = d_model
         self.n_head: int = n_head
         self.n_kv_head: int = n_kv_head
@@ -40,16 +55,6 @@ class DiTCustom(nn.Module):
         self.is_causal: bool = is_causal
         self.max_kv_cache: int = max_kv_cache
         self.T_total: int = T_total
-
-        # pre check
-        if self.n_head <= 0:
-            raise ValueError("n_head must be greater than 0")
-        if self.n_kv_head <= 0:
-            raise ValueError("n_kv_head must be greater than 0")
-        if self.n_layer <= 0:
-            raise ValueError("n_layer must be greater than 0")
-        if self.d_model <= 0:
-            raise ValueError("d_model must be greater than 0")
 
         # patchify / unpatchify 的几何参数（与 Conv3d 的 kernel / stride / padding 对应）
         self.in_channels: int = 16
@@ -75,6 +80,26 @@ class DiTCustom(nn.Module):
         )
         self.n_tokens: int = (
             self.grid_shape[0] * self.grid_shape[1] * self.grid_shape[2]
+        )
+        # DiTTrainer._setup 打印 tokens 时读取 num_tokens（与 DiT 保持一致）
+        self.num_tokens: int = self.n_tokens
+        # DiTEvaluator / PeriodicSampler 通过 model.config 读取 latent shape
+        self.config: ModelConfig = ModelConfig(
+            in_channels=self.in_channels,
+            patch_size_t=self.patch_size[0],
+            patch_size_h=self.patch_size[1],
+            patch_size_w=self.patch_size[2],
+            dim=self.d_model,
+            num_layers=self.n_layer,
+            num_heads=self.n_head,
+            mlp_ratio=float(ffn_factor),
+            dropout=float(drop_out),
+            latent_frames=self.latent_shape[0],
+            latent_height=self.latent_shape[1],
+            latent_width=self.latent_shape[2],
+            pad_to_patch_multiple=True,
+            text_dim=512,
+            text_max_length=77,
         )
 
         # dit blocks：每个 block 内 3 次 SDPA（self / text / t）+ 共享 1 个 FFN
@@ -129,36 +154,61 @@ class DiTCustom(nn.Module):
         )
 
     def step_t_2_ratio(self, T: torch.Tensor, T_Total: int) -> torch.Tensor:
+        """把时间步统一成 float ratio ∈ [0, 1]。
+
+        int/long 视为离散索引 T / T_Total；float 视为已经是 ratio（clamp 到 [0, 1]）。
+        """
         # pre check
         if T.ndim != 1:
             raise ValueError(f"T dim must be 1, but got {T.shape}")
-        if not (T.dtype == torch.int or T.dtype == torch.long):
-            raise ValueError(f"T must be int or long, but got {T.dtype}")
-        return T / T_Total
+        if T.is_floating_point():
+            return T.float().clamp(0.0, 1.0)
+        if T.dtype not in (torch.int, torch.long):
+            raise ValueError(f"T must be int, long or float, but got {T.dtype}")
+        return T.float() / T_Total
+
+    def _t_to_index(self, T: torch.Tensor) -> torch.Tensor:
+        """把时间步转成 step_embedding 需要的 long 索引 [B]。
+
+        - int/long：直接当离散索引，校验范围 [0, T_total)
+        - float ∈ [0, 1]：量化到 0..T_total-1（rectified flow 连续 t 的离散化）
+        """
+        if T.ndim != 1:
+            raise ValueError(f"T must be 1D, but got {T.shape}")
+        if T.is_floating_point():
+            return (T.float() * self.T_total).long().clamp(0, self.T_total - 1)
+        if T.dtype not in (torch.int, torch.long):
+            raise ValueError(f"T must be int, long or float, but got {T.dtype}")
+        index: torch.Tensor = T.long()
+        if int(index.min()) < 0 or int(index.max()) >= self.T_total:
+            raise ValueError(
+                f"T index must be in [0, {self.T_total}), got "
+                f"min={int(index.min())}, max={int(index.max())}"
+            )
+        return index
 
     def get_xt_and_velocity(
         self, x0: torch.Tensor, x1: torch.Tensor, T: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # dims
-        x_shape: torch.Size = x0.shape
-        batch: int = x_shape[0]
-        d_model: int = x_shape[2]
-
+        """rectified flow 插值与目标 velocity：支持任意 [B, ...]（如 5D latent）。"""
         # dim check
-        if x0.ndim != 3:
-            raise ValueError(f"x0 dim must be 3, but got {x0.shape}")
-        if x1.ndim != 3:
-            raise ValueError(f"x1 dim must be 3, but got {x1.shape}")
-        if d_model != self.d_model:
+        if x0.ndim < 2 or x1.ndim < 2:
             raise ValueError(
-                f"x0 dim must be same as d_model, but got {x0.shape} and {self.d_model}"
+                f"x0/x1 must have at least 2 dims, got {x0.shape} and {x1.shape}"
+            )
+        if x0.shape != x1.shape:
+            raise ValueError(
+                f"x0 and x1 must have the same shape, got {x0.shape} and {x1.shape}"
+            )
+        batch: int = x0.shape[0]
+        if T.ndim != 1 or T.shape[0] != batch:
+            raise ValueError(
+                f"T must be [B] with B={batch}, got {T.shape}"
             )
 
-        # convert T to t within [0,1]
+        # convert T to t within [0,1] and broadcast over all trailing dims
         t: torch.Tensor = self.step_t_2_ratio(T=T, T_Total=self.T_total)
-
-        # reshape
-        t = t.view(batch, 1, 1)
+        t = t.view(batch, *([1] * (x0.ndim - 1))).to(x0.dtype)
 
         xt: torch.Tensor = (1.0 - t) * x0 + t * x1
 
@@ -186,7 +236,7 @@ class DiTCustom(nn.Module):
         x: torch.Tensor,
         T: torch.Tensor,
         text: torch.Tensor,
-        text_mask: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
 
         # expect x dim to be [batch, channel, t, h, w]
@@ -195,17 +245,18 @@ class DiTCustom(nn.Module):
                 f"x dim must be [batch, channel, t, h, w], but got {x.shape}"
             )
 
-        # pre check step T
-        if not (T.dtype == torch.int or T.dtype == torch.long):
-            raise ValueError(f"T must be int or long, but got {T.dtype}")
-        if T.ndim != 1:
-            raise ValueError(f"T must be 1D, but got {T.shape}")
-
         x_shape: torch.Size = x.shape
         batch: int = x_shape[0]
         frames: int = x_shape[2]
         height: int = x_shape[3]
         width: int = x_shape[4]
+
+        # pre check step T：支持 float ∈ [0,1]（flow 连续 t）或 int/long 索引
+        if T.ndim != 1 or T.shape[0] != batch:
+            raise ValueError(
+                f"T must be [B] with B={batch}, got {T.shape}"
+            )
+        t_index: torch.Tensor = self._t_to_index(T)
 
         # conv3d proj, [batch, d_model, t, h/2, w/2]
         x_patch: torch.Tensor = self.patchify_fn(x)
@@ -223,7 +274,7 @@ class DiTCustom(nn.Module):
         )
 
         # step t embedding, t:[batch, 1], t_embedding:[batch, 1, 4*d_model]
-        t = T.view(batch, 1)
+        t = t_index.view(batch, 1)
         t_embedding: torch.Tensor = self.step_embedding_fn(t)
         # [batch, 4, d_model]
         t_embedding = t_embedding.view(batch, 4, self.d_model)

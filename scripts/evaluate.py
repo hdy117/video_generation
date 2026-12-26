@@ -16,8 +16,8 @@ from vg.config import (
 )
 from vg.factory import (
     build_clip_image_encoder,
-    build_dit,
     build_euler_sampler,
+    build_model,
     build_flow,
     build_latent_dataset,
     build_wan_vae,
@@ -72,6 +72,13 @@ def parse_args() -> argparse.Namespace:
         choices=("model", "ema"),
         help="使用 checkpoint 里的 model 或 ema 权重",
     )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default="dit",
+        choices=("dit", "dit_custom"),
+        help="模型架构：dit（默认）或 dit_custom（需与训练时一致）",
+    )
     return parser.parse_args()
 
 
@@ -98,7 +105,7 @@ def main() -> None:
     device: torch.device = torch.device(config.device)
 
     # 模型 + checkpoint
-    model = build_dit(model_config).to(device)
+    model = build_model(model_config, args.arch).to(device)
     store = TorchCheckpointStore(Path(config.output_dir) / "checkpoints")
     checkpoint_path: Path = _resolve_checkpoint(args.checkpoint, store)
     state = store.load(checkpoint_path)

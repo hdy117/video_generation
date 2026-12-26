@@ -241,6 +241,9 @@ video_generation/
 │   ├── train_dit.json          # DiT training config
 │   ├── model_dit_smoke.json    # 小模型（dim=64, 2 layers）smoke 配置
 │   └── train_dit_smoke.json    # 4 步 smoke 训练配置
+├── experiments/                # 每个实验一对同名 json + py（规范见 §6「实验规范」）
+│   ├── exp_001_dit_custom_overfit_clip8_bs8_2k.json
+│   └── exp_001_dit_custom_overfit_clip8_bs8_2k.py
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
@@ -251,7 +254,8 @@ video_generation/
 │   ├── gen_configs.py          # generate configs/*.json from proto
 │   ├── train_dit.py
 │   ├── sample.py
-│   └── evaluate.py
+│   ├── evaluate.py
+│   └── tensorboard.sh          # 启动 TensorBoard 查看训练曲线
 ├── vg/
 │   ├── interfaces/             # Protocol / ABC only, zero implementation
 │   │   ├── data.py
@@ -270,6 +274,9 @@ video_generation/
 │   │   ├── attention_guide.md  # self/cross attention 教学文档
 │   │   ├── dit_block.py        # DiTBlock（adaLN-Zero 调制）
 │   │   ├── dit.py              # DiT（patchify + blocks + unpatchify）
+│   │   ├── dit_block_custom.py # DiTBlockCustom（3 分支 SDPA + 共享 FFN）+ 3D RoPE
+│   │   ├── dit_custom.py       # DiTCustom（DiTBlockCustom + RoPE + unpatchify）
+│   │   ├── adaln_custom.py     # AdalnCustom
 │   │   ├── flow.py             # RectifiedFlow（插值 / velocity / MSE）
 │   │   └── clip_image_encoder.py  # frozen CLIP 图像/文本（CLIPScore）
 │   ├── data/
@@ -293,15 +300,16 @@ video_generation/
 │   ├── config_proto.py         # JSON <-> proto conversion helpers
 │   ├── config_types.py         # frozen dataclass configs
 │   ├── factory.py              # build_* from config
+│   ├── experiment.py           # 实验运行器（命名校验 + 装配训练 + experiment.json）
 │   └── utils/
 │       ├── video_io.py
 │       ├── memmap_writer.py
 │       ├── dtypes.py
 │       ├── logging.py          # get_logger (loguru)
-│       ├── metrics.py          # CsvMetricsLogger / psnr / ssim
+│       ├── metrics.py          # CsvMetricsLogger / TensorBoardMetricsLogger / CompositeMetricsLogger / psnr / ssim
 │       ├── checkpoint.py       # TorchCheckpointStore
 │       └── seed.py             # seed_everything
-├── tests/                      # 320 个测试（python -m pytest tests/ -q）
+├── tests/                      # 326 个测试（python -m pytest tests/ -q）
 │   ├── test_config*.py         # JSON/proto 配置校验、互转、生成一致性
 │   ├── test_wan_vae.py / test_clip_text_encoder.py / test_latent_cache.py
 │   ├── test_transformer_fast.py / test_rolling_cache.py   # 注意力模块
@@ -329,14 +337,24 @@ python scripts/preprocess.py --config configs/data_ucf101_51va.json
 # Latent / Text cache（VAE、CLIP 冻结，离线一次）
 python scripts/cache_latents.py --config configs/latent_cache.json
 
-# 训练
+# 训练（默认 arch=dit；--arch dit_custom 使用 DiTCustom）
 python scripts/train_dit.py --config configs/train_dit.json
 # smoke（小模型 4 步，只取前 8 条样本，输出 outputs/smoke_dit/）
 PYTHONPATH=. python scripts/train_dit.py --config configs/train_dit_smoke.json --max-items 8
 
+# 实验（规范见 §6「实验规范」：每个实验 experiments/exp_NNN_*.json + .py，输出 outputs/exp_NNN_*/）
+PYTHONPATH=. python experiments/exp_001_dit_custom_overfit_clip8_bs8_2k.py
+# TensorBoard 查看训练曲线（所有训练入口都会写 output_dir/tensorboard）
+scripts/tensorboard.sh                                         # 所有实验（--logdir outputs，端口 6006）
+scripts/tensorboard.sh exp_001_dit_custom_overfit_clip8_bs8_2k  # 单个实验
+scripts/tensorboard.sh all 6007                                # 指定端口
+BIND_ALL=1 scripts/tensorboard.sh                              # 允许远程访问（--bind_all）
+
 # 评估（默认读 output_dir/checkpoints 下最新 checkpoint；写 eval_report.json + eval_samples/*.mp4）
 python scripts/evaluate.py --config configs/train_dit.json --classes 0,1
 PYTHONPATH=. python scripts/evaluate.py --config configs/train_dit_smoke.json --classes 0,1 --steps 4 --loss-batches 1 --seed 0
+# 实验评估（--arch 与训练时一致）
+PYTHONPATH=. python scripts/evaluate.py --config experiments/exp_001_dit_custom_overfit_clip8_bs8_2k.json --arch dit_custom --classes 0 --steps 25
 
 # Config schema
 python scripts/gen_proto.py    # 改 proto/ 后重新生成 pb2 .py/.pyi
@@ -360,11 +378,36 @@ pytest tests/ -q
 
 **禁止跳过 overfit gate。**
 
+### 实验规范（强制）
+
+1. **每个实验一对同名文件**，放在 `experiments/`：
+   - `exp_<NNN>_<主要配置>.json`：训练配置（`TrainingConfig`，走 proto 校验）；
+   - `exp_<NNN>_<主要配置>.py`：该实验入口（`ARCH` / `MAX_ITEMS` / `INDICES` 常量 + `vg.experiment.run_experiment(CONFIG, ...)`）。
+2. **命名体现主要实验配置**：`exp_<三位序号>_<arch>_<任务/数据>_<关键超参>.json`，如
+   `exp_001_dit_custom_overfit_clip8_bs8_2k`（架构 dit_custom、8-clip overfit、batch 8、2000 步）。
+   序号从 `001` 递增、不复用；已完成的实验不修改 JSON，改配置就开新序号。
+3. **输出目录**：`outputs/exp_<NNN>_<与文件名 stem 完全相同>/`，一个实验一个目录。
+   `vg.experiment.run_experiment` 会强制校验 `output_dir == outputs/<config stem>`，不符合直接报错。
+4. **训练曲线**：所有训练入口（`train_dit.py` / 实验脚本）同时写 `metrics.csv` 和 `tensorboard/`
+   （tags：`loss` / `grad_norm` / `lr` / `step_time_s` / `peak_vram_mb`）。用启动脚本查看：
+   - 所有实验：`scripts/tensorboard.sh`（等价 `tensorboard --logdir outputs --port 6006`，浏览器打开 http://localhost:6006）
+   - 单个实验：`scripts/tensorboard.sh exp_<NNN>_<name>`（等价 `tensorboard --logdir outputs/exp_<NNN>_<name>/tensorboard`）
+   - 换端口：`scripts/tensorboard.sh exp_<NNN>_<name> 6007`；远程访问：`BIND_ALL=1 scripts/tensorboard.sh`（`--bind_all`）。
+5. **复现信息**：实验输出目录下的 `experiment.json` 记录 config 路径、`arch`、`max_items`、`indices`、
+   steps/batch/seed 及训练结果摘要。
+6. **常用产物**：`checkpoints/step_*.pt`、`metrics.csv`、`tensorboard/`、`experiment.json`；
+   周期采样在 `samples/step_*/`，评估产物 `eval_report.json` / `eval_samples/*.mp4`。
+7. **新实验流程**：复制 `exp_001_*` 的 json + py → 改序号与主要配置名 → json 里 `run_name` 和
+   `output_dir` 都改成新文件名 stem → 在 py 里改 `ARCH` / `MAX_ITEMS` / `INDICES` 或超参 → 运行
+   `PYTHONPATH=. python experiments/exp_<NNN>_<name>.py`。
+
 ## 7. 当前状态与下一步
 
 - 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；adaLN 独立模块（`vg/models/adaln.py`）与 `DiTBlock`（adaLN-Zero）已实现；DiT 整体（`vg/models/dit.py`）、flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
-- 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。
-- 下一步：按 `README.md` §6 gate 做 8-clip overfit（`scripts/train_dit.py --config configs/train_dit.json --max-items 8`，需临时小 steps 配置），再做全量训练与 `scripts/sample.py`。
+- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：3 分支 SDPA + 共享 FFN + 3D RoPE + unpatchify）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
+- 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。DiT 全量 60k 步在 ~41k 步发散（grad_norm 尖峰），最佳 checkpoint 为 `outputs/dit_flow/checkpoints/step_40000.pt`。
+- 实验：`exp_001_dit_custom_overfit_clip8_bs8_2k`（DiTCustom，28.7M 参数，B=8，2000 步，~0.12 s/step，peak VRAM 2.4 GB，输出 `outputs/exp_001_dit_custom_overfit_clip8_bs8_2k/`）：overfit loss 末段均值 0.165（DiT 对照 0.134），8-clip 重建 PSNR 13.20 / SSIM 0.387（DiT 对照 12.47 / 0.353），test flow loss 1.2704 / CLIPScore 0.2215。
+- 下一步：DiTCustom 8 个不同类别 overfit 对照（新开 `exp_002_*`）；DiT 从 `step_40000` resume 排查发散；或 DiTCustom 全量训练。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考
