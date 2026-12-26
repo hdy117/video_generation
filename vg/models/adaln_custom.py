@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class AdalnCustom(nn.Module):
@@ -31,22 +32,23 @@ class AdalnCustom(nn.Module):
             elementwise_affine=False,
         )
 
-        # proj of condition from input to output
-        self.cond_fn = nn.Linear(
-            in_features=self.cond_in_dim,
-            out_features=self.cond_out_dim,
-        )
-
         # init params set to 0.0
         nn.init.zeros_(self.scale_fn.weight)
         nn.init.zeros_(self.scale_fn.bias)
         nn.init.zeros_(self.shift_fn.weight)
         nn.init.zeros_(self.shift_fn.bias)
 
-    def modulate(self, x: torch.Tensor, raw_cond: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, raw_cond: torch.Tensor) -> torch.Tensor:
+        # pre check
+        if x.ndim != 3:
+            raise ValueError(f"Input tensor must be 3D tensor, but got {x.shape}")
+        if raw_cond.ndim != 3:
+            raise ValueError(
+                "Condition tensor must be 3D tensor, but got {raw_cond.shape}"
+            )
+
         norm_x: torch.Tensor = self.ln_fn(x)
-        cond: torch.Tensor = self.cond_fn(raw_cond)
-        scale: torch.Tensor = self.scale_fn(cond)
-        shift: torch.Tensor = self.shift_fn(cond)
+        scale: torch.Tensor = self.scale_fn(raw_cond)
+        shift: torch.Tensor = self.shift_fn(raw_cond)
         out = (1.0 + scale) * norm_x + shift
         return out
