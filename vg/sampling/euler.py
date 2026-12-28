@@ -76,12 +76,28 @@ class EulerSampler:
                     )
                 else:
                     mask_in = None
-                velocity: torch.Tensor = model(x_in, t_in, text_in, mask_in)
+                velocity: torch.Tensor = _forward_model(
+                    model, x_in, t_in, text_in, mask_in
+                )
                 cond_velocity, uncond_velocity = velocity.chunk(2, dim=0)
                 v: torch.Tensor = apply_cfg(
                     cond_velocity, uncond_velocity, self.guidance_scale
                 )
             else:
-                v = model(x, t, text_embeds, text_mask)
+                v = _forward_model(model, x, t, text_embeds, text_mask)
             x = x + dt * v
         return x
+
+
+def _forward_model(
+    model: torch.nn.Module,
+    x: torch.Tensor,
+    t: torch.Tensor,
+    text: torch.Tensor,
+    text_mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """模型有 inference 方法时走无梯度推理路径，否则直接 forward。"""
+    inference = getattr(model, "inference", None)
+    if callable(inference):
+        return inference(x, t, text, text_mask)
+    return model(x, t, text, text_mask)

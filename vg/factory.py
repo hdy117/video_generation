@@ -153,7 +153,7 @@ def build_data_preprocessor(config: DataConfig) -> PreprocessPipeline:
 
 
 def build_dit_custom(config: ModelConfig) -> DiTCustom:
-    """按 ModelConfig 构造 DiTCustom（2 分支 SDPA + 共享 FFN + 3D RoPE）。
+    """按 ModelConfig 构造 DiTCustom（MMDiT joint attention + adaLN + 3D RoPE）。
 
     几何参数（in_channels / patch_size / latent_shape）来自 ModelConfig：
     默认 patch 1×2×2（token 网格 13×8×10=1040）；patch 1×1×1 时不下采样

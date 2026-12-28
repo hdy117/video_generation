@@ -212,7 +212,7 @@ trainer.fit()
 - `AttentionBase`（`attention_base.py`）：`SelfAttentionFast` / `CrossAttentionFast` 的共享底座（`x_norm`、`q/k/v_proj`、`atten_out_proj`、`attn_out_norm`、`ffn`）。输入 `[..., L, d_model]`（至少 3 维，最后一维 = `d_model`），输出同 shape；支持任意 lead dims、GQA/MQA（`n_kv_head` 必须整除 `n_head`，`<= 0` 回退为 `n_head`）。
 - `SelfAttentionFast`（`self_attention_fast.py`）：Q/K/V 都来自 `x`；`forward(x)` 训练用（支持 `is_causal`），`inference(x)` 推理用（`@torch.no_grad()`，`max_kv_cache > 0` 时接入 `RollingKVCache`）。causal decode 分支：prefill 用 `is_causal=True`，单 token decode 用 `is_causal=False`，多 token decode 用显式 `_decode_causal_mask`（`kv_pos <= (kv_len - n_tokens) + i`）；`reset_cache()` 清空。
 - `CrossAttentionFast`（`cross_attention_fast.py`）：Q 来自 `x`，K/V 来自 `x_kv`（独立 `kv_norm`）；没有 `is_causal` 概念（`_attn_block_` 不接收 `is_causal`，SDPA 恒 `False`），不使用 rolling cache（`x_kv` 固定；`max_kv_cache` 参数仅继承保留）。`attn_mask` 支持通用 `[..., a, b, n_tokens_kv]`：`a` = head 维（`1` / `n_kv_head` / `n_head`，`n_kv_head` 自动 `repeat_interleave` 到 `n_head`），`b` = query 维（`1` / `Lq`），lead dims 可广播；简写 `[*lead, b, kv]` / `[*lead, kv]` / `[b, kv]` / `[kv]`；整型（uint8）转 bool、浮点视为 additive、device 自动对齐；输出秩 = `x.ndim + 1`。
-- `DiTBlockCustom`（`dit_block_custom.py`）：2 分支 SDPA（self + text）+ 共享 out_proj + 共享 FFN，self 分支可选 3D RoPE / self_mask，text 分支带 padding mask；`RotaryPositionEmbedding3D` 支持 `prefix_tokens`（t token 恒等旋转）。原 adaLN / DiTBlock / DiT 实现已移除。
+- `DiTBlockCustom`（`dit_block_custom.py`，直接继承 `nn.Module`，校验与投影代码内联，不再依赖 `AttentionBase`）：MMDiT 风格 joint attention（x 流 + cond 流拼成一条序列做一次双向 SDPA，不再有 cross-attention）+ 双流 FFN（x / cond 各一个）+ 双流 adaLN-Zero（`AdalnZero`：x/cond 各 attn/ffn 一路，共 4 个，无状态 forward 返回 scale/shift/gate）+ GQA/MQA（q 宽 d_model、k/v 宽 n_kv_head*d_h）+ 3D RoPE（只作用 x 流 q/k）；`forward`/`inference` 接受 `cond_mask` / `self_mask`（合并为 joint key mask）；`inference` 为无梯度无 dropout 的 forward 等价实现（Euler 采样优先调用）。`DiTCustom` 中 cond 流 = text token + t token（token 维 cat），`t_embedding` 同时作为 adaLN 的全局条件 `c`。
 - `RollingKVCache`（`rolling_cache.py`）：预分配环形 buffer `[*lead_dims, n_head, capacity, head_dim]`（non-persistent `register_buffer`），`index_copy_` 写入 + 写指针 / `torch.roll` 读出时间序，无 `cat`；`append(k, v)` / `get()` / `reset()`。
 - 教学文档：`vg/models/attention_guide.md`（self/cross attention 原理、例子、对比、mask 形状、本代码实现对照、FAQ）。
 - 测试：`tests/test_transformer_fast.py`（Self/Cross attention 的 shape、causal、GQA、mask、KV cache）、`tests/test_rolling_cache.py`、`tests/test_shapes.py`（DiTCustom shape/边界/mask）。
@@ -287,7 +287,7 @@ video_generation/
 │   │   ├── cross_attention_fast.py
 │   │   ├── rolling_cache.py    # RollingKVCache
 │   │   ├── attention_guide.md  # self/cross attention 教学文档
-│   │   ├── dit_block_custom.py # DiTBlockCustom（2 分支 SDPA + 共享 FFN）+ 3D RoPE
+│   │   ├── dit_block_custom.py # DiTBlockCustom（MMDiT joint attention + adaLN）+ 3D RoPE
 │   │   ├── dit_custom.py       # DiTCustom（DiTBlockCustom + RoPE + unpatchify）
 │   │   ├── flow.py             # RectifiedFlow（插值 / velocity / MSE）
 │   │   └── clip_image_encoder.py  # frozen CLIP 图像/文本（CLIPScore）
@@ -450,7 +450,7 @@ pytest tests/ -q
 ## 7. 当前状态与下一步
 
 - 状态：数据阶段已实现（可变长度 T=4k+1、min 37 / max 121 帧；train 4,194 / test 1,635）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；模型只有 DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`），原 adaLN / DiT / DiTBlock 已删除；flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
-- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：2 分支 SDPA（self + text）+ 共享 FFN + 3D RoPE + unpatchify；t_embedding 直接加到 x_seq）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
+- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：MMDiT joint attention（cond 流 = text + t token）+ 双流 FFN + adaLN-Zero + 3D RoPE + unpatchify；`inference` 为无梯度推理路径）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
 - 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。DiT 全量 60k 步在 ~41k 步发散（grad_norm 尖峰），最佳 checkpoint 为 `outputs/dit_flow/checkpoints/step_40000.pt`。
 - 实验：`exp_001_dit_custom_overfit_clip8_bs8_2k`（DiTCustom，28.7M 参数，B=8，2000 步，~0.12 s/step，peak VRAM 2.4 GB，输出 `outputs/exp_001_dit_custom_overfit_clip8_bs8_2k/`）：overfit loss 末段均值 0.165（DiT 对照 0.134），8-clip 重建 PSNR 13.20 / SSIM 0.387（DiT 对照 12.47 / 0.353），test flow loss 1.2704 / CLIPScore 0.2215。
 - 实验：`exp_002_dit_custom_full_bs48_20k_lr3e4`（DiTCustom 全量，bs48、20k 步、lr 3e-4、warmup 200、cosine→eta_min 1e-5；常驻内存 + 4 worker 预取 + copy stream 异步 H2D，GPU 利用率 ~100%）在 step 10000 按用户要求停止（`checkpoints/step_10000.pt`）；按新评估规范全 51 类 eval：`eval_final/`（51 个 `class_XX.mp4` + `report.json`），**test flow loss 0.3023 / CLIPScore 0.2453**；因只到 10k 且仅此一次 eligible eval，best == final（`best.json` 已记录）。该实验训练阶段早于新规范（旧 5k/4 类采样、checkpoint_every 5000）；新规范（每 2k 步 eval + 存 ckpt、过半步后判 best、best/final 单独 eval）从下一次实验（如 `exp_003_*`）生效。

@@ -28,7 +28,7 @@ def sinusoidal_timestep_embedding(
 
 
 class DiTCustom(nn.Module):
-    """DiT：patchify → DiTBlockCustom × n_layer（2 分支 SDPA + 共享 FFN）→ unpatchify。
+    """DiT：patchify → DiTBlockCustom × n_layer（MMDiT joint attention + adaLN）→ unpatchify。
 
     x:         [B, in_channels, T, H, W]  latent（Wan2.1 VAE 输出）
     T:         [B] long/int              离散时间步索引（0..T_total-1）
@@ -39,9 +39,10 @@ class DiTCustom(nn.Module):
     patchify：Conv3d(kernel=stride=patch_size, padding=[0,pad_h,0])：
     - 默认 patch_size=1×2×2：H=15 上下各 pad 1，token 网格 13 × 8 × 10 = 1,040，patch dim 64
     - patch_size=1×1×1：无空间下采样（patch_dim 16），token 网格 13 × 15 × 20 = 3,900
-    t_embedding（step t 的 sinusoidal 位置编码 + Linear 投影）作为额外 leading token
-    用 torch.cat 拼到 x_seq 前面（不走 cross-attn），blocks 之后丢弃该 token；
-    self 分支 q/k 应用 3D RoPE（t token 用零角度即恒等旋转）。
+    t_embedding（step t 的 sinusoidal 位置编码 + Linear 投影，[B, 1, d]）：
+    - 与 text token 在 token 维拼接成 cond 流 [B, L + 1, d]（joint attention 的第二个流）；
+    - 同时作为 adaLN 的全局条件 c（[B, 1, d]）调制每个 block 的 x / cond 流。
+    x 流（latent tokens）的 q/k 应用 3D RoPE；cond 流不旋转。
     """
 
     def __init__(
@@ -116,7 +117,7 @@ class DiTCustom(nn.Module):
             self.grid_shape[0] * self.grid_shape[1] * self.grid_shape[2]
         )
 
-        # dit blocks：每个 block 内 2 次 SDPA（self / text）+ 共享 1 个 FFN
+        # dit blocks：MMDiT joint attention（x 流 + cond 流）+ 各自 FFN + adaLN
         self.attn_blocks = nn.ModuleList(
             DiTBlockCustom(
                 d_model=d_model,
@@ -128,11 +129,11 @@ class DiTCustom(nn.Module):
             for _ in range(self.n_layer)
         )
 
-        # 3D RoPE（self 分支的 q / k）：prefix_tokens=1 表示开头拼接的 t token 不旋转
+        # 3D RoPE（只作用在 x 流 q / k；cond 流（text + t token）不旋转）
         self.rope = RotaryPositionEmbedding3D(
             grid_shape=self.grid_shape,
             d_head=self.d_model // self.n_head,
-            prefix_tokens=1,
+            prefix_tokens=0,
         )
 
         # conv3d proj
@@ -170,13 +171,15 @@ class DiTCustom(nn.Module):
         x = x.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
         return x.view(batch, self.in_channels, gt * pt, gh * ph, gw * pw)
 
-    def forward(
+    def _forward_impl(
         self,
         x: torch.Tensor,
         T: torch.Tensor,
         text: torch.Tensor,
-        text_mask: torch.Tensor | None = None,
-        latent_mask: torch.Tensor | None = None,
+        text_mask: torch.Tensor | None,
+        latent_mask: torch.Tensor | None,
+        *,
+        inference: bool,
     ) -> torch.Tensor:
         if x.ndim != 5:
             raise ValueError(
@@ -216,18 +219,39 @@ class DiTCustom(nn.Module):
             -2, -1
         )
 
-        # t_embedding 作为额外 token 拼到 x_seq 前面（不再走 cross-attn）：
-        # T 是离散索引，先转 ratio ∈ [0, 1)，再做 sinusoidal 位置编码 + 线性投影
+        # t embedding：离散索引 T -> ratio ∈ [0, 1) -> sinusoidal -> Linear -> [B, 1, d]
         t_ratio: torch.Tensor = T.float() / float(self.T_total)
         t_sin: torch.Tensor = sinusoidal_timestep_embedding(t_ratio, self.d_model)
         t_embedding: torch.Tensor = self.step_embedding_proj(t_sin).unsqueeze(1)
-        x_seq = torch.cat([t_embedding.to(dtype=x_seq.dtype), x_seq], dim=-2)
 
-        # text embedding, text:[batch, L, 512] -> [batch, L, d_model]
+        # cond 流 = text tokens + t token（token 维拼接），[B, L + 1, d]
         text_embedding: torch.Tensor = self.text_embedding_fn(text)
+        cond: torch.Tensor = torch.cat(
+            [text_embedding.to(dtype=x_seq.dtype), t_embedding.to(dtype=x_seq.dtype)],
+            dim=-2,
+        )
+        cond_mask: torch.Tensor | None = None
+        if text_mask is not None:
+            m: torch.Tensor = text_mask
+            if not m.dtype.is_floating_point and m.dtype != torch.bool:
+                m = m.bool()
+            if m.ndim == 4:
+                m = m[:, 0, 0, :]
+            if m.ndim != 2 or m.shape[0] != batch or m.shape[1] != text.shape[1]:
+                raise ValueError(
+                    f"text_mask must be [B, {text.shape[1]}] with B={batch}, "
+                    f"got {tuple(text_mask.shape)}"
+                )
+            if m.device != x_seq.device:
+                m = m.to(device=x_seq.device)
+            # t token 始终有效
+            t_valid: torch.Tensor = torch.ones(
+                batch, 1, dtype=torch.bool, device=m.device
+            )
+            cond_mask = torch.cat([m, t_valid], dim=1)
 
         # 可选可变长度 latent mask：[B, T_latent] bool（True=有效帧），
-        # 展成 token mask [B, 1, 1, n_tokens + 1] 传给各 block 的 self-attention
+        # 展成 x 流 token mask [B, num_tokens] 传给 joint attention 的 key mask
         self_mask: torch.Tensor | None = None
         if latent_mask is not None:
             expected: tuple[int, int] = (batch, self.grid_shape[0])
@@ -242,55 +266,87 @@ class DiTCustom(nn.Module):
             if frame_mask.device != x_seq.device:
                 frame_mask = frame_mask.to(device=x_seq.device)
             hw_tokens: int = self.grid_shape[1] * self.grid_shape[2]
-            token_mask: torch.Tensor = (
+            self_mask = (
                 frame_mask.unsqueeze(-1)
                 .expand(batch, self.grid_shape[0], hw_tokens)
                 .reshape(batch, self.num_tokens)
             )
-            # 开头拼接的 t token 始终有效
-            t_valid: torch.Tensor = torch.ones(
-                batch, 1, dtype=torch.bool, device=token_mask.device
-            )
-            token_mask = torch.cat([t_valid, token_mask], dim=1)
-            self_mask = token_mask[:, None, None, :]
 
-        # dit（逐 block activation checkpointing：省显存、反向时重算前向）
+        # dit（训练时逐 block activation checkpointing：省显存、反向时重算前向）
         use_checkpoint: bool = (
-            self.grad_checkpoint and self.training and torch.is_grad_enabled()
+            self.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and not inference
         )
         for attn_blk in self.attn_blocks:
             if use_checkpoint:
 
                 def _run_block(
                     x_in: torch.Tensor,
-                    text_in: torch.Tensor,
+                    cond_in: torch.Tensor,
                     _blk: DiTBlockCustom = attn_blk,
-                ) -> torch.Tensor:
+                ) -> tuple[torch.Tensor, torch.Tensor]:
                     return _blk.forward(
                         x_in,
-                        text_in,
-                        text_mask=text_mask,
-                        rope=self.rope,
+                        cond_in,
+                        c=t_embedding,
+                        cond_mask=cond_mask,
                         self_mask=self_mask,
+                        rope=self.rope,
                     )
 
-                x_seq = checkpoint_fn(
-                    _run_block, x_seq, text_embedding, use_reentrant=False
+                x_seq, cond = checkpoint_fn(
+                    _run_block, x_seq, cond, use_reentrant=False
+                )
+            elif inference:
+                x_seq, cond = attn_blk.inference(
+                    x_seq,
+                    cond,
+                    c=t_embedding,
+                    cond_mask=cond_mask,
+                    self_mask=self_mask,
+                    rope=self.rope,
                 )
             else:
-                x_seq = attn_blk.forward(
+                x_seq, cond = attn_blk.forward(
                     x_seq,
-                    text_embedding,
-                    text_mask=text_mask,
-                    rope=self.rope,
+                    cond,
+                    c=t_embedding,
+                    cond_mask=cond_mask,
                     self_mask=self_mask,
+                    rope=self.rope,
                 )
-
-        # 丢掉开头拼接的 t token，恢复 num_tokens
-        x_seq = x_seq[:, 1:, :]
 
         # 输出头：final norm -> Linear -> unpatchify -> 裁掉 H 的 pad 行
         x_seq = self.final_norm(x_seq)
         x_tokens: torch.Tensor = self.head(x_seq)  # [batch, n_tokens, patch_dim]
         out: torch.Tensor = self._unpatchify(x_tokens)  # [B, C, T, H_pad, W_pad]
         return out[:, :, :frames, self.pad_h : self.pad_h + height, :width]
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        T: torch.Tensor,
+        text: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
+        latent_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """训练前向：joint attention（x 流 + cond 流）+ adaLN 调制。"""
+        return self._forward_impl(
+            x, T, text, text_mask, latent_mask, inference=False
+        )
+
+    @torch.no_grad()
+    def inference(
+        self,
+        x: torch.Tensor,
+        T: torch.Tensor,
+        text: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
+        latent_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """推理前向：无梯度、无 dropout，其余与 forward 一致（Euler 采样用）。"""
+        return self._forward_impl(
+            x, T, text, text_mask, latent_mask, inference=True
+        )

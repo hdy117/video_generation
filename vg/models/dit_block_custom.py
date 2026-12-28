@@ -1,11 +1,8 @@
-from networkx import generate_network_text
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-
-from vg.models.attention_base import AttentionBase
-from vg.models.rolling_cache import RollingKVCache
 
 
 class RotaryPositionEmbedding3D(nn.Module):
@@ -134,329 +131,344 @@ class RotaryPositionEmbedding3D(nn.Module):
 
 
 class AdalnZero(nn.Module):
+    """adaLN-Zero 调制（无状态）：全局条件 c -> (scale, shift, gate)。
+
+    c: [B, 1, d_model]（或 [B, d_model]）全局条件向量（如 timestep embedding token）
+    near-zero 初始化（最后一层 normal std=1e-6）：初始 scale/shift/gate ≈ 0 ->
+    norm 近似普通 LayerNorm，gate ≈ 0 使残差支路接近恒等（adaLN-Zero）；
+    相比精确 0，第一层 MLP 从第 0 步就有非零梯度。
+    """
+
     def __init__(self, d_model: int):
         super().__init__()
         self.d_model = d_model
-
-        self.md_proj = nn.Linear(
-            in_features=self.d_model, out_features=3 * self.d_model
+        self.low_rank: int = max(self.d_model // 8, 1)
+        self.md_proj = nn.Sequential(
+            nn.Linear(in_features=self.d_model, out_features=self.low_rank),
+            nn.GELU(),
+            nn.Linear(in_features=self.low_rank, out_features=3 * self.d_model),
         )
+        self.norm_x = nn.LayerNorm(normalized_shape=d_model, elementwise_affine=False)
 
-        self.norm_x = nn.LayerNorm(
-            normalized_shape=self.d_model, elementwise_affine=False
-        )
+        # near-zero init（adaLN-Zero）：只初始化最后一层为近 0（std=1e-6），
+        # 保证初始 block 接近恒等，同时第一层 MLP 从第 0 步就有梯度
+        nn.init.normal_(self.md_proj[-1].weight, mean=0.0, std=1e-6)
+        nn.init.normal_(self.md_proj[-1].bias, mean=0.0, std=1e-6)
 
-        # zero init
-        nn.init.zeros_(self.md_proj.weight)
-        nn.init.zeros_(self.md_proj.bias)
+    def forward(
+        self, c: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """c -> (scale, shift, gate)，每个 [B, 1, d_model]。"""
+        scale, shift, gate = self.md_proj(c).chunk(3, dim=-1)
+        return scale, shift, gate
 
-        self.scale: torch.Tensor = None
-        self.shift: torch.Tensor = None
-        self.gate: torch.Tensor = None
-
-    def forward(self, cond: torch.Tensor) -> None:
-        """计算 scale, shift, gate"""
-        # md_proj: [B, T, d_model] -> [B, T, 3 * d_model]
-        cond_proj: torch.Tensor = self.md_proj(cond)
-        # chunk into scale, shift, gate
-        self.scale, self.shift, self.gate = cond_proj.chunk(3, dim=-1)
-
-    def get_scale_shift_gate(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """获取 scale, shift, gate"""
-        return self.scale, self.shift, self.gate
-
-    def norm(
-        self,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        """模态编码: scale * x + shift"""
-        # norm_x: [B, T, d_model]
-        norm_x: torch.Tensor = self.norm_x(x)
-        x_md = (1.0 + self.scale) * norm_x + self.shift
-        return x_md
+    def adaln_norm(
+        self, x: torch.Tensor, c: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """返回 (modulated_norm(x), gate)：x_mod = (1 + scale) * LN(x) + shift。"""
+        scale, shift, gate = self.forward(c)
+        x_norm: torch.Tensor = self.norm_x(x)
+        return (1.0 + scale) * x_norm + shift, gate
 
 
-class DiTBlockCustom(AttentionBase):
+class DiTBlockCustom(nn.Module):
+    """MMDiT 风格 joint attention block：x 流 + cond 流共享一次 SDPA + 各自 FFN。
+
+    从 nn.Module 直接派生（不再继承 AttentionBase；所需的输入校验与基础投影
+    直接写在本类中，避免继承引入未使用的死参数）。
+
+    - cond 流是 text token 与 t token 在 token 维拼接的序列（[B, L_cond, d]）；
+      x 流是 latent token（[B, N_x, d]）；两个流拼成一条序列做一次全双向
+      joint self-attention（不再有 cross-attention）。
+    - 两路 q/k/v 各自独立投影（支持 GQA/MQA：q 宽 d_model，k/v 宽 n_kv_head*d_h）；
+      x 流 q/k 可应用 3D RoPE，cond 流不旋转（不同模态，不在同一空间网格）。
+    - 每个流有自己的 out_proj 与 FFN，并用 adaLN-Zero 调制（条件 c 是全局向量，
+      如 t embedding token [B, 1, d]；x 与 cond 各 2 个 AdalnZero：attn / ffn）。
+    - cond_mask / self_mask：key 维 padding mask（True=保留），合并成 joint key
+      mask [B, 1, 1, L_cond + N_x] 传给 SDPA；None 表示全部有效。
+    """
+
     def __init__(
         self,
         d_model: int = 512,
         n_head: int = 8,
         n_kv_head: int = 8,
-        is_causal: bool = False,
-        max_kv_cache: int = 0,
         drop_out: float = 0.1,
         ffn_factor: int = 4,
     ):
-        super().__init__(
-            d_model=d_model,
-            n_head=n_head,
-            n_kv_head=n_kv_head,
-            is_causal=is_causal,
-            max_kv_cache=max_kv_cache,
-            drop_out=drop_out,
-            ffn_factor=ffn_factor,
-        )
-        # 推理用 rolling KV cache；首次 inference 时按输入形状惰性创建
-        self.kv_cache: RollingKVCache | None = None
+        super().__init__()
+        # pre check（与 AttentionBase 的校验规则保持一致）
+        if ffn_factor <= 0:
+            raise ValueError(
+                f"ffn_factor must be greater than 0. ffn_factor={ffn_factor}"
+            )
+        if not isinstance(ffn_factor, int):
+            raise ValueError(f"ffn_factor must be an integer. ffn_factor={ffn_factor}")
+        if d_model <= 0:
+            raise ValueError(f"d_model must be greater than 0. d_model={d_model}")
+        if not (0.0 <= drop_out < 1.0):
+            raise ValueError(f"drop_out must be in [0, 1). drop_out={drop_out}")
+        if n_head <= 0:
+            raise ValueError(f"n_head must be greater than 0. n_head={n_head}")
+        if n_kv_head <= 0:
+            n_kv_head = n_head
+        if n_head % n_kv_head != 0:
+            raise ValueError(
+                f"n_head must be divisible by n_kv_head. n_head={n_head}, n_kv_head={n_kv_head}"
+            )
+        if d_model % n_head != 0:
+            raise ValueError(
+                f"d_model must be divisible by n_head. d_model={d_model}, n_head={n_head}"
+            )
 
-        # cond and x qkv proj
-        self.x_qkv_proj = nn.Linear(
-            in_features=self.d_model, out_features=3 * self.d_model
-        )
-        self.cond_qkv_proj = nn.Linear(
-            in_features=self.d_model, out_features=3 * self.d_model
-        )
+        self.d_model: int = d_model
+        self.n_head: int = n_head
+        self.n_kv_head: int = n_kv_head
+        self.dropout_prob: float = drop_out
+        self.ffn_dim: int = ffn_factor * d_model
+        # 每个注意力头的维度；SDPA 的 scale 是乘数，标准值是 1 / sqrt(head_dim)
+        self.d_h_model: int = d_model // n_head
+        self.scale_value: float = math.sqrt(1.0 / self.d_h_model)
 
-        # attn out proj for cond
+        # qkv 投影：q 宽 d_model，k/v 宽 n_kv_head * d_h（支持 GQA/MQA）
+        kv_dim: int = self.n_kv_head * self.d_h_model
+        qkv_dim: int = self.d_model + 2 * kv_dim
+        self.x_qkv_proj = nn.Linear(in_features=self.d_model, out_features=qkv_dim)
+        self.cond_qkv_proj = nn.Linear(in_features=self.d_model, out_features=qkv_dim)
+
+        # 两路输出投影与 FFN（x 流 ffn 宽 ffn_dim；cond 流 ffn_cond 宽 d_model）
+        self.atten_out_x_proj = nn.Linear(
+            in_features=self.d_model, out_features=self.d_model
+        )
         self.attn_out_cond_proj = nn.Linear(
             in_features=self.d_model, out_features=self.d_model
         )
-
-        # ffn
+        self.ffn_x = nn.Sequential(
+            nn.Linear(in_features=self.d_model, out_features=self.ffn_dim),
+            nn.GELU(),
+            nn.Linear(in_features=self.ffn_dim, out_features=self.d_model),
+        )
         self.ffn_cond = nn.Sequential(
             nn.Linear(in_features=self.d_model, out_features=self.ffn_dim),
             nn.GELU(),
             nn.Linear(in_features=self.ffn_dim, out_features=self.d_model),
         )
 
-        # adaln zero
+        # adaLN-Zero：x / cond 各自 attn 与 ffn 两路调制
         self.adaln_x_attn = AdalnZero(d_model=self.d_model)
         self.adaln_x_ffn = AdalnZero(d_model=self.d_model)
         self.adaln_cond_attn = AdalnZero(d_model=self.d_model)
         self.adaln_cond_ffn = AdalnZero(d_model=self.d_model)
+
+    def pre_check_input_(self, x: torch.Tensor) -> None:
+        """校验输入：至少 3 维，且最后一维等于 d_model。"""
+        if x.ndim < 3:
+            raise ValueError(
+                f"input tensor must be at least 3-dimensional. input tensor shape={x.shape}"
+            )
+        if x.shape[-1] != self.d_model:
+            raise ValueError(
+                f"ending dimension must be equal to d_model. d_model={self.d_model}, "
+                f"ending dimension={x.shape[-1]}"
+            )
 
     def qkv_proj_(
         self,
         x: torch.Tensor,
         qkv_proj: nn.Linear,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Query, key, value projection."""
-        # dims
-        x_shape: torch.Size = x.shape
-        lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
-        n_token_x: int = x_shape[-2]
+        """Query, key, value projection（支持 GQA：q 宽 d_model，k/v 宽 kv_dim）。"""
+        lead_dims: tuple[int, ...] = tuple(x.shape[:-2])
+        n_token: int = x.shape[-2]
+        kv_dim: int = self.n_kv_head * self.d_h_model
 
-        # q, k, v projection -> [..., n_token_x, d_model] / [..., n_token_x, n_kv_head * d_h_model]
+        # support GQA
         qkv: torch.Tensor = qkv_proj(x)
-        q, k, v = qkv.chunk(3, dim=-1)
+        q, k, v = qkv.split([self.d_model, kv_dim, kv_dim], dim=-1)
 
-        # [..., n_head, n_token_x, d_h_model] / [..., n_kv_head, n_token_x, d_h_model]
-        q = q.view(*lead_dims, n_token_x, self.n_head, self.d_h_model).transpose(-3, -2)
-        k = k.view(*lead_dims, n_token_x, self.n_kv_head, self.d_h_model).transpose(
+        # [..., n_head, n_token, d_h] / [..., n_kv_head, n_token, d_h]
+        q = q.view(*lead_dims, n_token, self.n_head, self.d_h_model).transpose(-3, -2)
+        k = k.view(*lead_dims, n_token, self.n_kv_head, self.d_h_model).transpose(
             -3, -2
         )
-        v = v.view(*lead_dims, n_token_x, self.n_kv_head, self.d_h_model).transpose(
+        v = v.view(*lead_dims, n_token, self.n_kv_head, self.d_h_model).transpose(
             -3, -2
         )
-
         return q, k, v
+
+    @staticmethod
+    def _mask_to_2d_(
+        mask: torch.Tensor | None,
+        batch: int,
+        length: int,
+        name: str,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """把 mask 规范成 bool [B, length]；None 原样返回。"""
+        if mask is None:
+            return None
+        m: torch.Tensor = mask
+        if not m.dtype.is_floating_point and m.dtype != torch.bool:
+            m = m.bool()
+        if m.ndim == 4:
+            m = m[:, 0, 0, :]
+        if m.ndim != 2 or m.shape[0] != batch or m.shape[1] != length:
+            raise ValueError(
+                f"{name} must be [B, {length}] with B={batch}, got {tuple(mask.shape)}"
+            )
+        if m.device != device:
+            m = m.to(device=device)
+        return m
+
+    def _joint_mask_(
+        self,
+        cond_mask: torch.Tensor | None,
+        self_mask: torch.Tensor | None,
+        batch: int,
+        n_cond: int,
+        n_x: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """合并 cond / x 的 key mask -> [B, 1, 1, n_cond + n_x]（True=保留）。"""
+        if cond_mask is None and self_mask is None:
+            return None
+        cm = self._mask_to_2d_(cond_mask, batch, n_cond, "cond_mask", device)
+        xm = self._mask_to_2d_(self_mask, batch, n_x, "self_mask", device)
+        if cm is None:
+            cm = torch.ones(batch, n_cond, dtype=torch.bool, device=device)
+        if xm is None:
+            xm = torch.ones(batch, n_x, dtype=torch.bool, device=device)
+        return torch.cat([cm, xm], dim=1)[:, None, None, :]
+
+    def _forward_impl(
+        self,
+        x: torch.Tensor,
+        cond: torch.Tensor,
+        c: torch.Tensor | None,
+        cond_mask: torch.Tensor | None,
+        self_mask: torch.Tensor | None,
+        rope: RotaryPositionEmbedding3D | None,
+        dropout_prob: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.pre_check_input_(x)
+        self.pre_check_input_(cond)
+        if x.shape[:-2] != cond.shape[:-2]:
+            raise ValueError(
+                f"x and cond lead dims must match, got {tuple(x.shape)} vs "
+                f"{tuple(cond.shape)}"
+            )
+        batch: int = x.shape[0]
+        n_x: int = x.shape[-2]
+        n_cond: int = cond.shape[-2]
+
+        # 全局条件 c（adaLN）：[B, 1, d_model]；缺省时用 cond 的 token 均值
+        if c is None:
+            c = cond.mean(dim=-2, keepdim=True)
+        elif c.ndim == 2:
+            c = c[:, None, :]
+        if c.shape != (batch, 1, self.d_model):
+            raise ValueError(
+                f"c must be [B, 1, d_model]={(batch, 1, self.d_model)}, "
+                f"got {tuple(c.shape)}"
+            )
+        if c.device != x.device:
+            c = c.to(device=x.device)
+        if c.dtype != x.dtype:
+            c = c.to(dtype=x.dtype)
+
+        # adaLN 调制后的输入
+        x_attn_in, gate_x_attn = self.adaln_x_attn.adaln_norm(x, c)
+        cond_attn_in, gate_cond_attn = self.adaln_cond_attn.adaln_norm(cond, c)
+
+        # qkv（x 流与 cond 流独立投影；x 流 q/k 应用 3D RoPE）
+        q_x, k_x, v_x = self.qkv_proj_(x_attn_in, self.x_qkv_proj)
+        q_cond, k_cond, v_cond = self.qkv_proj_(cond_attn_in, self.cond_qkv_proj)
+        if rope is not None:
+            q_x = rope.rotate(q_x)
+            k_x = rope.rotate(k_x)
+
+        # joint attention：序列顺序 [cond tokens, x tokens]
+        joint_mask: torch.Tensor | None = self._joint_mask_(
+            cond_mask, self_mask, batch, n_cond, n_x, x.device
+        )
+        attn_output: torch.Tensor = F.scaled_dot_product_attention(
+            torch.cat([q_cond, q_x], dim=-2),
+            torch.cat([k_cond, k_x], dim=-2),
+            torch.cat([v_cond, v_x], dim=-2),
+            attn_mask=joint_mask,
+            dropout_p=dropout_prob,
+            is_causal=False,
+            scale=self.scale_value,
+            enable_gqa=self.n_head != self.n_kv_head,
+        )
+        # 合并 head 维度 -> [B, n_cond + n_x, d_model]
+        attn_output = attn_output.transpose(-3, -2).reshape(
+            batch, n_cond + n_x, self.d_model
+        )
+        attn_out_cond, attn_out_x = attn_output.split([n_cond, n_x], dim=-2)
+
+        # 残差（adaLN-Zero gate）
+        x_residual: torch.Tensor = x + gate_x_attn * self.atten_out_x_proj(attn_out_x)
+        cond_residual: torch.Tensor = cond + gate_cond_attn * self.attn_out_cond_proj(
+            attn_out_cond
+        )
+
+        # FFN（各自 adaLN 调制）
+        x_ffn_in, gate_x_ffn = self.adaln_x_ffn.adaln_norm(x_residual, c)
+        cond_ffn_in, gate_cond_ffn = self.adaln_cond_ffn.adaln_norm(cond_residual, c)
+        x_out: torch.Tensor = x_residual + gate_x_ffn * self.ffn_x(x_ffn_in)
+        cond_out: torch.Tensor = cond_residual + gate_cond_ffn * self.ffn_cond(
+            cond_ffn_in
+        )
+        return x_out, cond_out
 
     def forward(
         self,
         x: torch.Tensor,
         cond: torch.Tensor,
+        c: torch.Tensor | None = None,
+        cond_mask: torch.Tensor | None = None,
+        self_mask: torch.Tensor | None = None,
+        rope: RotaryPositionEmbedding3D | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Self-attention + FFN block。
+        """joint attention + 双流 FFN（训练；带 dropout 与 RoPE/mask）。
 
-        x: [..., n_token_x, d_model] -> [..., n_token_x, d_model]
+        x:         [B, N_x, d_model]       latent token 流
+        cond:      [B, L_cond, d_model]    条件 token 流（text tokens + t token）
+        c:         [B, 1, d_model] 或 None   adaLN 全局条件（如 t embedding token）；
+                   None 时用 cond.mean(dim=-2) 代替
+        cond_mask: None 或 [B, L_cond]     cond key 的 padding mask（True=有效）
+        self_mask: None 或 [B, N_x]        x key 的 padding mask（True=有效）
+        rope:      None 或 RotaryPositionEmbedding3D（只作用在 x 流 q/k）
+        -> (x_out [B, N_x, d_model], cond_out [B, L_cond, d_model])
         """
-        # pre check
-        self.pre_check_input_(x)
-
-        # dims
-        x_shape: torch.Size = x.shape
-        lead_dims: tuple[int, ...] = tuple(x_shape[:-2])
-        n_token_x: int = x_shape[-2]
-
-        cond_shape: torch.Size = cond.shape
-        n_token_cond: int = cond_shape[-2]
-
-        # total token
-        n_token_all = n_token_x + n_token_cond
-
-        # modulate x and cond
-        x_norm: torch.Tensor = self.adaln_x_attn.norm(x)
-        cond_norm: torch.Tensor = self.adaln_cond_attn.norm(cond)
-
-        # qkv
-        q, k, v = self.qkv_proj_(x_norm, self.x_qkv_proj)
-        q_cond, k_cond, v_cond = self.qkv_proj_(cond_norm, self.cond_qkv_proj)
-
-        # scaled dot production -> [..., n_head, n_token_all, d_h_model]
-        attn_output: torch.Tensor = F.scaled_dot_product_attention(
-            torch.cat([q_cond, q], dim=-2),
-            torch.cat([k_cond, k], dim=-2),
-            torch.cat([v_cond, v], dim=-2),
-            attn_mask=None,
-            dropout_p=self.dropout_prob if self.training else 0.0,
-            is_causal=self.is_causal,
-            scale=self.scale_value,
-            enable_gqa=self.n_head != self.n_kv_head,
+        return self._forward_impl(
+            x,
+            cond,
+            c,
+            cond_mask=cond_mask,
+            self_mask=self_mask,
+            rope=rope,
+            dropout_prob=self.dropout_prob if self.training else 0.0,
         )
-        # 合并 head 维度 -> [..., n_token_all, d_model]
-        attn_output: torch.Tensor = attn_output.transpose(-3, -2).reshape(
-            *lead_dims,
-            n_token_all,
-            self.d_model,
-        )
-
-        # split attn output value
-        attn_out_cond, attn_out_x = attn_output.split([n_token_cond, n_token_x], dim=-2)
-
-        # residual for cond and x
-        x_residual = x + self.adaln_x_attn.gate * self.atten_out_proj(attn_out_x)
-        codn_residual: torch.Tensor = (
-            cond + self.adaln_cond_attn.gate * self.attn_out_cond_proj(attn_out_cond)
-        )
-
-        # attn_output norm
-        x_out_norm: torch.Tensor = self.adaln_x_ffn.norm_x(x_residual)
-        cond_out_norm: torch.Tensor = self.adaln_cond_ffn.norm_x(codn_residual)
-
-        # ffn
-        x_out: torch.Tensor = x_residual + self.adaln_x_ffn.gate * self.ffn(x_out_norm)
-        cond_out: torch.Tensor = (
-            codn_residual + self.adaln_cond_ffn.gate * self.ffn_cond(cond_out_norm)
-        )
-
-        return x_out, cond_out
 
     @torch.no_grad()
-    def inference(self, x: torch.Tensor) -> torch.Tensor:
-        """Self-attention + FFN block（推理）。
-
-        x: [..., n_token_x, d_model] -> [..., n_token_x, d_model]
-
-        max_kv_cache == 0 时不使用 cache（等价于 forward）；
-        max_kv_cache > 0 时把 k/v 写入 rolling KV cache（最多保留最近
-        max_kv_cache 个 token），支持 prefill（多 token）与逐 token decode。
-        """
-        # pre check
-        self.pre_check_input_(x)
-
-        q, k, v = self.qkv_proj_(x)
-        n_token_x: int = k.shape[-2]
-        kv_len: int = n_token_x
-
-        if self.max_kv_cache <= 0:
-            # 不启用 cache：直接做一次普通注意力
-            out: torch.Tensor = self._attn_block_(
-                x,
-                q,
-                k,
-                v,
-                is_causal=self.is_causal,
-                dropout_prob=0.0,
-            )
-            return out
-
-        # 惰性创建 / 复用 rolling cache；形状或 dtype 变化时重建
-        cache: RollingKVCache = self._ensure_cache(k)
-        had_history: bool = cache.length > 0
-        # append k,v into cache
-        cache.append(k, v)
-        k, v = cache.get()
-        # kv_len is old kv_len + len(current k)
-        kv_len = k.shape[-2]
-
-        # ------------------------------------------------------------------
-        # 选择 causal 方式：SDPA 的 is_causal=True 是「左上角对齐」的三角 mask，
-        # 只在 q_len == kv_len（prefill）时等价于标准 causal；
-        # 一旦 kv_len > q_len（decode，cache 里有历史），必须自己控制。
-        #
-        #   is_causal | 场景              | is_causal 参数 | attn_mask
-        #   ----------+-------------------+----------------+-----------------------
-        #   False     | 任意              | False          | None（全部可见）
-        #   True      | prefill (无历史)  | True           | None（SDPA 三角）
-        #   True      | 单 token decode   | False          | None（q 看全部 cache）
-        #   True      | 多 token decode   | False          | _decode_causal_mask()
-        #
-        # 多 token decode 的 mask（例：历史 4 个 token，本次新 chunk 2 个 token，
-        # kv_len = 6, n_token_x = 2；行 = q 位置 i，列 = kv 位置）：
-        #
-        #   kv_pos:  0  1  2  3 | 4  5
-        #            └── 历史 ──┘ └ 新 chunk ┘
-        #   q0 (i=0): 1  1  1  1 | 1  0    ← 可看 0..(kv_len-n_token_x)+0 = 0..4
-        #   q1 (i=1): 1  1  1  1 | 1  1    ← 可看 0..(kv_len-n_token_x)+1 = 0..5
-        #
-        # 1 = 保留（True），0 = 屏蔽（False）；公式：kv_pos <= (kv_len - n_token_x) + i
-        # 缓存回绕后 kv 里是「最近 capacity 个 token」，最后 n_token_x 个仍是本次
-        # chunk，所以同一公式依然成立。
-        # ------------------------------------------------------------------
-        attn_mask: torch.Tensor | None = None
-        if not self.is_causal:
-            # 非 causal：每个 query 看全部 cache（历史 + 本次 chunk）
-            is_causal = False
-        elif not had_history:
-            # causal prefill：只有本次的 token（q_len == kv_len），直接用 SDPA 的 is_causal
-            is_causal = True
-        elif n_token_x == 1:
-            # causal 单 token decode：q 看全部 cache；SDPA 的 is_causal 按左上角
-            # 对齐的三角 mask 会只看第 0 个 kv，所以这里关掉
-            is_causal = False
-        else:
-            # causal 多 token decode：q 在序列中的绝对位置是
-            # (kv_len - n_token_x) + i，不能直接用左上角对齐的 is_causal；
-            # 显式构造 mask，让 q 位置 i 允许看 kv 的 [0, (kv_len - n_token_x) + i]。
-            attn_mask = self._decode_causal_mask(k, n_token_x, kv_len)
-            is_causal = False
-
-        # attention and ffn output
-        out = self._attn_block_(
+    def inference(
+        self,
+        x: torch.Tensor,
+        cond: torch.Tensor,
+        c: torch.Tensor | None = None,
+        cond_mask: torch.Tensor | None = None,
+        self_mask: torch.Tensor | None = None,
+        rope: RotaryPositionEmbedding3D | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """推理版 forward：无梯度、无 dropout（其余与 forward 完全一致）。"""
+        return self._forward_impl(
             x,
-            q,
-            k,
-            v,
-            is_causal=is_causal,
+            cond,
+            c,
+            cond_mask=cond_mask,
+            self_mask=self_mask,
+            rope=rope,
             dropout_prob=0.0,
-            attn_mask=attn_mask,
         )
-
-        return out
-
-    def reset_cache(self) -> None:
-        """清空 rolling KV cache（在开始新序列前调用）。"""
-        if self.kv_cache is not None:
-            self.kv_cache.reset()
-
-    def _ensure_cache(self, k: torch.Tensor) -> RollingKVCache:
-        """返回与当前 k 的 lead_dims / n_kv_head / head_dim / dtype / device 匹配的 cache。
-
-        不匹配时重建（重置为新序列）。
-        """
-        lead_dims: tuple[int, ...] = tuple(k.shape[:-3])
-        head_dim: int = k.shape[-1]
-        cache: RollingKVCache | None = self.kv_cache
-        if (
-            cache is None
-            or cache.lead_dims != lead_dims
-            or cache.n_head != self.n_kv_head
-            or cache.head_dim != head_dim
-            or cache.capacity != self.max_kv_cache
-            or cache.k.dtype != k.dtype
-            or cache.k.device != k.device
-        ):
-            cache = RollingKVCache(
-                n_head=self.n_kv_head,
-                head_dim=head_dim,
-                capacity=self.max_kv_cache,
-                lead_dims=lead_dims,
-                dtype=k.dtype,
-                device=k.device,
-            )
-            self.kv_cache = cache
-        return cache
-
-    def _decode_causal_mask(
-        self, k: torch.Tensor, n_token_x: int, kv_len: int
-    ) -> torch.Tensor:
-        """多 token decode 的 causal mask：q 位置 i 可看 kv 的 <= (kv_len - n_token_x) + i。
-
-        -> bool [*lead_dims, 1, n_token_x, kv_len]（True = 保留）
-        """
-        q_pos: torch.Tensor = torch.arange(n_token_x, device=k.device)[:, None]
-        kv_pos: torch.Tensor = torch.arange(kv_len, device=k.device)[None, :]
-        allowed: torch.Tensor = kv_pos <= (kv_len - n_token_x) + q_pos
-        lead_dims: tuple[int, ...] = tuple(k.shape[:-3])
-        mask: torch.Tensor = allowed.view(*([1] * len(lead_dims)), 1, n_token_x, kv_len)
-        return mask.expand(*lead_dims, 1, n_token_x, kv_len)

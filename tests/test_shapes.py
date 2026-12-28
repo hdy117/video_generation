@@ -232,6 +232,47 @@ def test_dit_custom_default_patch1x2x2_geometry_preserved() -> None:
     assert model.pad_h == 1
 
 
+def test_dit_custom_inference_matches_forward() -> None:
+    cfg = _small_config()
+    model = build_model(cfg).eval()
+    x, t, text, mask = _inputs(config=cfg)
+
+    out_fwd = model(x, t, text, mask)
+    out_inf = model.inference(x, t, text, mask)
+
+    assert out_inf.shape == out_fwd.shape
+    assert torch.allclose(out_fwd, out_inf, atol=1e-6)
+
+
+def test_dit_custom_adaln_zero_init_is_identity_block() -> None:
+    """adaLN-Zero（near-zero init, std=1e-6）：block 初始近似恒等映射。"""
+    cfg = _small_config()
+    model = build_model(cfg).train()
+    block = model.attn_blocks[0]
+    torch.manual_seed(0)
+    x = torch.randn(2, 6, model.d_model)
+    cond = torch.randn(2, 5, model.d_model)
+    c = torch.randn(2, 1, model.d_model)
+    block.eval()
+    with torch.no_grad():
+        x_out, cond_out = block.forward(x, cond, c=c)
+    # near-zero init（非精确 0）：初始输出与输入差异在 1e-4 以内
+    assert torch.allclose(x_out, x, atol=1e-4)
+    assert torch.allclose(cond_out, cond, atol=1e-4)
+
+
+def test_dit_custom_text_mask_blocks_padding_tokens() -> None:
+    """text_mask=False 的 text token 不应影响输出。"""
+    cfg = _small_config()
+    model = build_model(cfg).eval()
+    x, t, text, mask = _inputs(config=cfg)
+    text2 = text.clone()
+    text2[0, 3] = torch.randn_like(text2[0, 3])  # mask[0,3] = False
+    out1 = model(x, t, text, mask)
+    out2 = model(x, t, text2, mask)
+    assert torch.allclose(out1[0], out2[0], atol=1e-5)
+
+
 def test_dit_custom_latent_mask_isolates_padding() -> None:
     cfg = _small_config()
     model = build_model(cfg).eval()
