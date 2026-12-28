@@ -25,6 +25,7 @@ from vg.factory import (
 from vg.training.evaluator import DiTEvaluator, EvalReport
 from vg.utils import get_logger
 from vg.utils.checkpoint import TorchCheckpointStore
+from vg.utils.dtypes import resolve_autocast_dtype
 from vg.utils.seed import seed_everything
 
 # 默认配置（JSON，由 proto schema 约束）
@@ -148,8 +149,19 @@ def main() -> None:
     if args.skip_video:
         class_indices = []
 
+    eval_autocast: torch.dtype | None = (
+        resolve_autocast_dtype(config.precision)
+        if device.type == "cuda"
+        else None
+    )
     evaluator = DiTEvaluator(
-        model, flow, sampler, vae=vae, clip=clip, device=device
+        model,
+        flow,
+        sampler,
+        vae=vae,
+        clip=clip,
+        device=device,
+        autocast_dtype=eval_autocast,
     )
     report: EvalReport = evaluator.evaluate(
         dataset,

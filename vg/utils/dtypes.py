@@ -28,3 +28,16 @@ def resolve_dtype(name: str) -> torch.dtype:
         raise ValueError(
             f"dtype must be one of float32/float16/bfloat16, got {name!r}"
         ) from exc
+
+
+def resolve_autocast_dtype(precision: str) -> torch.dtype | None:
+    """把训练/评估精度名转成 CUDA autocast dtype（fp32 关闭 autocast）。"""
+    if precision == "fp32":
+        return None
+    if precision == "bf16":
+        return torch.bfloat16
+    if precision == "fp16":
+        return torch.float16
+    raise ValueError(
+        f"precision must be one of fp32/bf16/fp16, got {precision!r}"
+    )

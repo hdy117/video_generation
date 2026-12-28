@@ -96,6 +96,74 @@ def _model_dit() -> pb.ModelConfig:
     return message
 
 
+def _model_dit_d768_h12_kv6() -> pb.ModelConfig:
+    """DiTCustom 大模型配置：dim=768, 12 layers, 12 heads, GQA n_kv_head=6。"""
+    message: pb.ModelConfig = pb.ModelConfig()
+    message.in_channels = 16
+    message.patch_size_t = 1
+    message.patch_size_h = 2
+    message.patch_size_w = 2
+    message.dim = 768
+    message.num_layers = 12
+    message.num_heads = 12
+    message.n_kv_head = 6
+    # d768/12 层 bs32 显存 >16GB，逐 block gradient checkpointing 省显存
+    message.grad_checkpoint = True
+    message.mlp_ratio = 4.0
+    message.dropout = 0.0
+    message.latent_frames = 13
+    message.latent_height = 15
+    message.latent_width = 20
+    message.pad_to_patch_multiple = True
+    message.text_dim = 512
+    message.text_max_length = 77
+    return message
+
+
+def _model_dit_d768_h12_kv6_t50() -> pb.ModelConfig:
+    """同 d768_h12_kv6，但 T_total=50（时间步离散 embedding 桶数 25→50）。"""
+    message: pb.ModelConfig = _model_dit_d768_h12_kv6()
+    message.t_total = 50
+    return message
+
+
+def _model_dit_d768_h12_kv6_t50_patch1x1() -> pb.ModelConfig:
+    """同 d768_h12_kv6_t50，但 patch=1×1×1（不做空间 1/4 下采样，tokens=3900）。"""
+    message: pb.ModelConfig = _model_dit_d768_h12_kv6_t50()
+    message.patch_size_h = 1
+    message.patch_size_w = 1
+    return message
+
+
+def _model_dit_d768_h12_kv6_l31() -> pb.ModelConfig:
+    """d768_h12_kv6，但 latent_frames=31（对应最长 121 视频帧 = 4*30+1）。"""
+    message: pb.ModelConfig = _model_dit_d768_h12_kv6()
+    message.latent_frames = 31
+    return message
+
+
+def _model_dit_d768_h12_kv6_t50_l31() -> pb.ModelConfig:
+    """d768_h12_kv6_t50，但 latent_frames=31（最长 121 视频帧）。"""
+    message: pb.ModelConfig = _model_dit_d768_h12_kv6_t50()
+    message.latent_frames = 31
+    return message
+
+
+def _model_dit_d768_h12_kv6_t50_patch1x1_l31() -> pb.ModelConfig:
+    """exp_008: d768 h12 kv6 t50，patch 1×1×1，12 层，latent_frames=31（最长 121 帧）。"""
+    message: pb.ModelConfig = _model_dit_d768_h12_kv6_t50_patch1x1()
+    message.latent_frames = 31
+    return message
+
+
+def _model_dit_d768_h12_kv6_t50_patch1x1_l21_l31() -> pb.ModelConfig:
+    """exp_007: d768 h12 kv6 t50，patch 1×1×1，num_layers=21，latent_frames=31（最长 121 帧）。"""
+    message: pb.ModelConfig = _model_dit_d768_h12_kv6_t50_patch1x1()
+    message.latent_frames = 31
+    message.num_layers = 21
+    return message
+
+
 def _train_dit() -> pb.TrainingConfig:
     """DiT flow-matching 训练配置（AdamW / cosine / bf16 / EMA）。"""
     message: pb.TrainingConfig = pb.TrainingConfig()
@@ -201,6 +269,17 @@ CONFIG_BUILDERS: dict[str, Callable[[], Message]] = {
     "wan_vae": _wan_vae,
     "latent_cache": _latent_cache,
     "model_dit": _model_dit,
+    "model_dit_d768_h12_kv6": _model_dit_d768_h12_kv6,
+    "model_dit_d768_h12_kv6_t50": _model_dit_d768_h12_kv6_t50,
+    "model_dit_d768_h12_kv6_t50_patch1x1": _model_dit_d768_h12_kv6_t50_patch1x1,
+    "model_dit_d768_h12_kv6_l31": _model_dit_d768_h12_kv6_l31,
+    "model_dit_d768_h12_kv6_t50_l31": _model_dit_d768_h12_kv6_t50_l31,
+    "model_dit_d768_h12_kv6_t50_patch1x1_l31": (
+        _model_dit_d768_h12_kv6_t50_patch1x1_l31
+    ),
+    "model_dit_d768_h12_kv6_t50_patch1x1_l21_l31": (
+        _model_dit_d768_h12_kv6_t50_patch1x1_l21_l31
+    ),
     "train_dit": _train_dit,
     "model_dit_smoke": _model_dit_smoke,
     "train_dit_smoke": _train_dit_smoke,

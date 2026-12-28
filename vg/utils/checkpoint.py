@@ -27,8 +27,18 @@ class TorchCheckpointStore:
         """先写临时文件再原子替换，避免中断留下损坏的 checkpoint。"""
         if step < 0:
             raise ValueError(f"step must be >= 0, got {step}")
-        target: Path = self._directory / f"step_{step}.pt"
-        tmp: Path = self._directory / f"step_{step}.pt.tmp"
+        return self._save_atomic(state, f"step_{step}.pt")
+
+    def save_named(self, state: dict[str, Any], name: str) -> Path:
+        """按固定名字保存（如 best.pt），同样原子替换。"""
+        if not name or "/" in name or ".." in name:
+            raise ValueError(f"invalid checkpoint name: {name!r}")
+        return self._save_atomic(state, f"{name}.pt")
+
+    def _save_atomic(self, state: dict[str, Any], filename: str) -> Path:
+        """torch.save → 临时文件 → os.replace 原子替换。"""
+        target: Path = self._directory / filename
+        tmp: Path = self._directory / f"{filename}.tmp"
         torch.save(state, tmp)
         os.replace(tmp, target)
         return target

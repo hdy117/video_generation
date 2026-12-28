@@ -13,6 +13,10 @@ class CheckpointStore(Protocol):
         """保存 step 对应的状态，返回写入路径。"""
         ...
 
+    def save_named(self, state: dict[str, Any], name: str) -> Path:
+        """按固定名字保存状态（如 best），返回写入路径。"""
+        ...
+
     def load(self, path: Path) -> dict[str, Any]:
         """加载指定路径的 checkpoint 字典。"""
         ...

@@ -89,6 +89,26 @@ class BaseTrainer(ABC):
     def _on_sample(self, step: int) -> None:
         """周期采样的钩子；默认无操作，子类按需覆盖。"""
 
+    def _should_eval(self, step: int) -> bool:
+        """评估时机：每 eval_every 步，以及最后一步；eval_every <= 0 表示关闭。"""
+        every: int = int(self.config.eval_every)
+        if every <= 0:
+            return False
+        return step == self.config.steps or step % every == 0
+
+    def _on_eval(self, step: int) -> None:
+        """周期评估的钩子；默认无操作，子类按需覆盖。"""
+
+    def _should_test_loss(self, step: int) -> bool:
+        """轻量 test loss 记录时机：每 test_loss_every 步 + 最后一步；<=0 关闭。"""
+        every: int = int(self.config.test_loss_every)
+        if every <= 0:
+            return False
+        return step == self.config.steps or step % every == 0
+
+    def _on_test_loss(self, step: int) -> None:
+        """轻量 test loss 记录的钩子；默认无操作，子类按需覆盖。"""
+
     def fit(self) -> TrainReport:
         """运行训练循环，返回 TrainReport。"""
         self._setup()
@@ -127,6 +147,10 @@ class BaseTrainer(ABC):
                 log.info(f"saved checkpoint: {path}")
             if self._should_sample(step):
                 self._on_sample(step)
+            if self._should_eval(step):
+                self._on_eval(step)
+            if self._should_test_loss(step):
+                self._on_test_loss(step)
 
         self.logger.close()
         elapsed_s: float = time.perf_counter() - start_time

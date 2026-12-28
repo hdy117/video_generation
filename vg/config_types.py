@@ -166,6 +166,9 @@ class ModelConfig:
     pad_to_patch_multiple: bool = True
     text_dim: int = 512
     text_max_length: int = 77
+    n_kv_head: int | None = None
+    grad_checkpoint: bool = False
+    t_total: int = 25
 
     def __post_init__(self) -> None:
         # 所有尺寸/数量字段必须为正整数
@@ -181,6 +184,18 @@ class ModelConfig:
             raise ValueError(
                 f"dim ({self.dim}) must be divisible by num_heads ({self.num_heads})"
             )
+        # 可选 GQA/MQA：n_kv_head 必须是正数且整除 num_heads
+        if self.n_kv_head is not None:
+            if self.n_kv_head <= 0:
+                raise ValueError("n_kv_head must be positive")
+            if self.num_heads % self.n_kv_head != 0:
+                raise ValueError(
+                    f"num_heads ({self.num_heads}) must be divisible by "
+                    f"n_kv_head ({self.n_kv_head})"
+                )
+        # 时间步离散 embedding 桶数 T_total 必须是正整数
+        if self.t_total <= 0:
+            raise ValueError(f"t_total must be positive, got {self.t_total}")
         # 不允许 pad 时，latent 各维必须能被对应 patch 整除
         if not self.pad_to_patch_multiple:
             checks: tuple[tuple[int, int, str], ...] = (
@@ -210,11 +225,15 @@ class TrainingConfig:
     weight_decay: float = 0.01
     warmup_steps: int = 2000
     lr_schedule: str = "cosine"
+    eta_min: float = 0.0
     grad_clip: float = 1.0
     precision: str = "bf16"
     ema_decay: float = 0.9999
     checkpoint_every: int = 5000
     sample_every: int = 5000
+    eval_every: int = 0
+    test_loss_every: int = 0
+    test_loss_samples: int = 0
     prompt_dropout: float = 0.1
     device: str = "cuda"
     resume_from: Path | None = None
@@ -242,4 +261,22 @@ class TrainingConfig:
         if self.lr_schedule not in ("cosine", "constant"):
             raise ValueError(
                 f"lr_schedule must be cosine/constant, got {self.lr_schedule!r}"
+            )
+        # cosine 终值 eta_min 必须在 [0, learning_rate]
+        if not (0.0 <= self.eta_min <= self.learning_rate):
+            raise ValueError(
+                f"eta_min must be in [0, learning_rate={self.learning_rate}], "
+                f"got {self.eta_min}"
+            )
+        # eval_every 为负数非法（0 表示关闭周期评估）
+        if self.eval_every < 0:
+            raise ValueError(f"eval_every must be >= 0, got {self.eval_every}")
+        # 轻量 test loss 配置：间隔/采样条数不能为负（0 = 关闭 / 全量）
+        if self.test_loss_every < 0:
+            raise ValueError(
+                f"test_loss_every must be >= 0, got {self.test_loss_every}"
+            )
+        if self.test_loss_samples < 0:
+            raise ValueError(
+                f"test_loss_samples must be >= 0, got {self.test_loss_samples}"
             )

@@ -162,3 +162,81 @@ def test_sinusoidal_timestep_embedding_shape_and_bounds() -> None:
     assert embed.abs().max() <= 1.0 + 1e-6
     with pytest.raises(ValueError, match="even"):
         sinusoidal_timestep_embedding(t, 7)
+
+
+def test_dit_custom_patch1x1_no_downsample() -> None:
+    from vg.factory import build_model
+
+    cfg = _small_config(
+        in_channels=2,
+        patch_size_h=1,
+        patch_size_w=1,
+        dim=32,
+        latent_frames=2,
+        latent_height=3,
+        latent_width=4,
+        text_dim=512,
+        text_max_length=4,
+        mlp_ratio=2.0,
+    )
+    model = build_model(cfg, "dit_custom").eval()
+
+    assert model.grid_shape == (2, 3, 4)
+    assert model.n_tokens == 24
+    assert model.patch_dim == 2  # in_channels 2 × patch 1×1×1
+    assert model.pad_h == 0
+
+    x = torch.randn(2, 2, 2, 3, 4)
+    t = torch.rand(2)
+    text = torch.randn(2, 4, 512)
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    out = model(x, t, text, mask)
+
+    assert out.shape == x.shape
+    assert torch.isfinite(out).all()
+
+
+def test_dit_custom_default_patch1x2x2_geometry_preserved() -> None:
+    from vg.factory import build_model
+
+    cfg = ModelConfig(dim=32, num_layers=1, num_heads=2, mlp_ratio=2.0)
+    model = build_model(cfg, "dit_custom")
+
+    assert model.grid_shape == (13, 8, 10)
+    assert model.n_tokens == 1040
+    assert model.patch_dim == 64
+    assert model.pad_h == 1
+
+
+def test_dit_custom_latent_mask_isolates_padding() -> None:
+    from vg.factory import build_model
+
+    cfg = _small_config(
+        in_channels=2,
+        patch_size_h=1,
+        patch_size_w=1,
+        dim=32,
+        latent_frames=2,
+        latent_height=3,
+        latent_width=4,
+        text_dim=512,
+        text_max_length=4,
+        mlp_ratio=2.0,
+    )
+    model = build_model(cfg, "dit_custom").eval()
+    torch.manual_seed(0)
+    x1 = torch.randn(2, 2, 2, 3, 4)
+    x2 = x1.clone()
+    x2[1, :, 1] = torch.randn_like(x2[1, :, 1])  # 只改 sample 1 的 padding 帧
+    t = torch.rand(2)
+    text = torch.randn(2, 4, 512)
+    mask = torch.ones(2, 4, dtype=torch.bool)
+    latent_mask = torch.tensor([[True, True], [True, False]])
+
+    out1 = model(x1, t, text, mask, latent_mask=latent_mask)
+    out2 = model(x2, t, text, mask, latent_mask=latent_mask)
+
+    # sample 1 的有效帧 0 不应受 padding 帧内容影响
+    assert torch.allclose(out1[1, :, 0], out2[1, :, 0], atol=1e-5)
+    with pytest.raises(ValueError, match="latent_mask"):
+        model(x1, t, text, mask, latent_mask=torch.ones(2, 3, dtype=torch.bool))

@@ -165,7 +165,8 @@ def load_model_config(path: Path) -> ModelConfig:
         "in_channels", "patch_size_t", "patch_size_h", "patch_size_w",
         "dim", "num_layers", "num_heads", "mlp_ratio", "dropout",
         "latent_frames", "latent_height", "latent_width",
-        "pad_to_patch_multiple", "text_dim", "text_max_length",
+        "pad_to_patch_multiple", "text_dim", "text_max_length", "n_kv_head",
+        "grad_checkpoint", "t_total",
     )
     kwargs: dict[str, object] = {
         name: getattr(message, name) if message.HasField(name) else getattr(defaults, name)
@@ -181,8 +182,9 @@ def load_training_config(path: Path) -> TrainingConfig:
     # 标量字段名列表：显式设置则取 JSON 值，否则取默认值
     scalar_fields: tuple[str, ...] = (
         "run_name", "seed", "batch_size", "steps", "learning_rate",
-        "beta1", "beta2", "weight_decay", "warmup_steps",
+        "beta1", "beta2", "weight_decay", "warmup_steps", "eta_min",
         "grad_clip", "ema_decay", "checkpoint_every", "sample_every",
+        "eval_every", "test_loss_every", "test_loss_samples",
         "prompt_dropout", "device",
     )
     kwargs: dict[str, object] = {

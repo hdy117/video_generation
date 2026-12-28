@@ -111,6 +111,9 @@ message ModelConfig {
   // Text conditioning (frozen CLIP text tower output).
   optional int32 text_dim = 14;        // 512
   optional int32 text_max_length = 15; // 77
+  optional int32 n_kv_head = 16;       // GQA/MQA key/value head 数（缺省 = num_heads）
+  optional bool grad_checkpoint = 17;  // DiTCustom 逐 block activation checkpointing
+  optional int32 t_total = 18;         // DiTCustom 时间步离散 embedding 桶数 T_total（默认 25）
 }
 
 // ---------------------------------------------------------------------------
@@ -139,4 +142,8 @@ message TrainingConfig {
   optional double prompt_dropout = 19;    // 0.1 -> CFG unconditional row
   optional string device = 20;
   optional string resume_from = 21;      // checkpoint path, optional
+  optional double eta_min = 22;          // cosine 衰减终值 learning rate（默认 0）
+  optional int32 eval_every = 23;        // 训练中周期 eval 间隔（0=关闭）
+  optional int32 test_loss_every = 24;   // 轻量 test flow loss 记录间隔（0=关闭）
+  optional int32 test_loss_samples = 25; // test loss 采样条数（0=全量 test split）
 }

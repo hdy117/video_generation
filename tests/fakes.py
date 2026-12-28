@@ -26,11 +26,16 @@ class FakeCheckpointStore:
 
     def __init__(self) -> None:
         self.saved: dict[int, dict[str, Any]] = {}
+        self.saved_named: dict[str, dict[str, Any]] = {}
         self.loaded: list[Path] = []
 
     def save(self, state: dict[str, Any], step: int) -> Path:
         self.saved[step] = state
         return Path(f"memory/step_{step}.pt")
+
+    def save_named(self, state: dict[str, Any], name: str) -> Path:
+        self.saved_named[name] = state
+        return Path(f"memory/{name}.pt")
 
     def load(self, path: Path) -> dict[str, Any]:
         self.loaded.append(Path(path))

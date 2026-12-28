@@ -30,6 +30,7 @@ class RotaryPositionEmbedding3D(nn.Module):
         d_head: int,
         *,
         theta: float = 10000.0,
+        prefix_tokens: int = 0,
     ) -> None:
         super().__init__()
         # pre check
@@ -41,13 +42,20 @@ class RotaryPositionEmbedding3D(nn.Module):
             raise ValueError(f"d_head must be a positive even number, got {d_head}")
         if theta <= 0:
             raise ValueError(f"theta must be positive, got {theta}")
+        if prefix_tokens < 0:
+            raise ValueError(
+                f"prefix_tokens must be >= 0, got {prefix_tokens}"
+            )
 
         self.grid_shape: tuple[int, int, int] = tuple(int(s) for s in grid_shape)  # type: ignore[assignment]
         self.d_head: int = int(d_head)
         self.theta: float = float(theta)
-        self.n_tokens: int = (
+        # 开头 prefix_tokens 个 token 不参与旋转（cos=1, sin=0，恒等）
+        self.prefix_tokens: int = int(prefix_tokens)
+        self.n_grid_tokens: int = (
             self.grid_shape[0] * self.grid_shape[1] * self.grid_shape[2]
         )
+        self.n_tokens: int = self.prefix_tokens + self.n_grid_tokens
 
         cos: torch.Tensor
         sin: torch.Tensor
@@ -86,7 +94,13 @@ class RotaryPositionEmbedding3D(nn.Module):
             ],
             dim=-1,
         )
-        angles = angles.reshape(self.n_tokens, self.d_head // 2)
+        angles = angles.reshape(self.n_grid_tokens, self.d_head // 2)
+        if self.prefix_tokens > 0:
+            # leading token 用零角度：cos=1, sin=0 -> 旋转后不变
+            pad: torch.Tensor = torch.zeros(
+                self.prefix_tokens, self.d_head // 2, dtype=angles.dtype
+            )
+            angles = torch.cat([pad, angles], dim=0)
         return angles.cos(), angles.sin()
 
     def rotate(self, x: torch.Tensor) -> torch.Tensor:
@@ -120,26 +134,28 @@ class RotaryPositionEmbedding3D(nn.Module):
 
 
 class DiTBlockCustom(AttentionBase):
-    """多分支 attention block：3 次 SDPA（self / text / t）+ 共享 1 个 FFN。
+    """多分支 attention block：2 次 SDPA（self / text）+ 共享 1 个 FFN。
 
     仿照 self_attention_fast.py 的写法：继承 AttentionBase，复用 q/k/v/out 投影、
     x_norm、attn_out_norm、ffn 与输入校验；结构为 qkv_proj_ → _attn_block_ →
     forward / inference。
 
     与 SelfAttentionFast 的区别：
-      - query 只有一份，来自 x（三个分支共用）；
-      - key/value 有三份来源：x（self）、text（cross）、t_tokens（cross）；
-      - 三个 SDPA 的输出相加后共用同一个 atten_out_proj 和同一个 FFN
+      - query 只有一份，来自 x（两个分支共用）；
+      - key/value 有两份来源：x（self）、text（cross）；
+      - 两个 SDPA 的输出相加后共用同一个 atten_out_proj 和同一个 FFN
         （每层只有 1 个 FFN）；
       - self 分支可选应用 3D RoPE（rope=RotaryPositionEmbedding3D）：只旋转
-        self 分支的 q/k，text / t 分支不在同一空间网格上，不旋转。
+        self 分支的 q/k，text 分支不在同一空间网格上，不旋转；
+      - 时间步 embedding 不再走 cross-attn，由 DiTCustom 直接加到 x_seq 上。
 
     x:         [..., n_tokens, d_model]
     text:      [..., n_text, d_model]
-    t_tokens:  [..., n_t, d_model]
     text_mask: None 或可广播到 [..., n_tokens, n_text] 的 bool/int mask
                （True/1 = 保留，False/0 = 屏蔽），只作用在 text 分支
     rope:      None 或 RotaryPositionEmbedding3D，只作用在 self 分支
+    self_mask: None 或 [B, n_tokens] / [B, 1, 1, n_tokens]（True=有效 token），
+               只作用在 self 分支（可变长度 padding 时屏蔽尾部 token）
     ->         [..., n_tokens, d_model]
     """
 
@@ -155,45 +171,38 @@ class DiTBlockCustom(AttentionBase):
             d_model=d_model,
             n_head=n_head,
             n_kv_head=n_kv_head,
-            # 三个分支都是双向注意力，没有因果概念
+            # 两个分支都是双向注意力，没有因果概念
             is_causal=False,
             max_kv_cache=0,
             drop_out=drop_out,
             ffn_factor=ffn_factor,
         )
         # self 分支复用 AttentionBase 的 k_proj / v_proj；
-        # text 和 t 分支各自独立的 k/v 投影（n_kv_head 组，支持 GQA/MQA）
+        # text 分支独立的 k/v 投影（n_kv_head 组，支持 GQA/MQA）
         kv_dim: int = self.d_h_model * self.n_kv_head
         self.k_text_proj = nn.Linear(in_features=self.d_model, out_features=kv_dim)
         self.v_text_proj = nn.Linear(in_features=self.d_model, out_features=kv_dim)
-        self.k_t_proj = nn.Linear(in_features=self.d_model, out_features=kv_dim)
-        self.v_t_proj = nn.Linear(in_features=self.d_model, out_features=kv_dim)
-        # text / t 与 x 是不同模态，各自独立的 LayerNorm（不共用 x_norm 的 affine 参数）
+        # text 与 x 是不同模态，独立的 LayerNorm（不共用 x_norm 的 affine 参数）
         self.text_norm = nn.LayerNorm(normalized_shape=self.d_model)
-        self.t_norm = nn.LayerNorm(normalized_shape=self.d_model)
 
     def qkv_proj_(
         self,
         x: torch.Tensor,
         text: torch.Tensor,
-        t_tokens: torch.Tensor,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
     ]:
-        """三个分支的 Query, key, value projection。
+        """两个分支的 Query, key, value projection。
 
-        q 来自 x（三个分支共用）：
+        q 来自 x（两个分支共用）：
             x        [..., n_tokens, d_model] ─x_norm──► q_proj ─► q [..., n_head, n_tokens, d_h]
-        k/v 三份来源：
+        k/v 两份来源：
             x        [..., n_tokens, d_model] ─x_norm────► k_proj/v_proj ─► [..., n_kv_head, n_tokens, d_h]
             text     [..., n_text,   d_model] ─text_norm─► k_text_proj/v_text_proj ─► [..., n_kv_head, n_text, d_h]
-            t_tokens [..., n_t,      d_model] ─t_norm────► k_t_proj/v_t_proj ─► [..., n_kv_head, n_t, d_h]
         """
         # dims
         x_shape: torch.Size = x.shape
@@ -203,10 +212,6 @@ class DiTBlockCustom(AttentionBase):
         text_shape: torch.Size = text.shape
         lead_dims_text: tuple[int, ...] = tuple(text_shape[:-2])
         n_text: int = text_shape[-2]
-
-        t_shape: torch.Size = t_tokens.shape
-        lead_dims_t: tuple[int, ...] = tuple(t_shape[:-2])
-        n_t: int = t_shape[-2]
 
         # x norm：q 与 self 分支的 k/v 共用同一份归一化结果
         x_norm: torch.Tensor = self.x_norm(x)
@@ -220,11 +225,6 @@ class DiTBlockCustom(AttentionBase):
         text_norm: torch.Tensor = self.text_norm(text)
         k_text: torch.Tensor = self.k_text_proj(text_norm)
         v_text: torch.Tensor = self.v_text_proj(text_norm)
-
-        # t 分支 k/v（t_tokens 先过独立的 t_norm）
-        t_norm: torch.Tensor = self.t_norm(t_tokens)
-        k_t: torch.Tensor = self.k_t_proj(t_norm)
-        v_t: torch.Tensor = self.v_t_proj(t_norm)
 
         # [..., n_head, n_tokens, d_h_model] / [..., n_kv_head, n_tokens, d_h_model]
         q = q.view(*lead_dims, n_tokens, self.n_head, self.d_h_model).transpose(-3, -2)
@@ -240,14 +240,8 @@ class DiTBlockCustom(AttentionBase):
         v_text = v_text.view(
             *lead_dims_text, n_text, self.n_kv_head, self.d_h_model
         ).transpose(-3, -2)
-        k_t = k_t.view(
-            *lead_dims_t, n_t, self.n_kv_head, self.d_h_model
-        ).transpose(-3, -2)
-        v_t = v_t.view(
-            *lead_dims_t, n_t, self.n_kv_head, self.d_h_model
-        ).transpose(-3, -2)
 
-        return q, k_self, v_self, k_text, v_text, k_t, v_t
+        return q, k_self, v_self, k_text, v_text
 
     def _sdpa_(
         self,
@@ -282,20 +276,20 @@ class DiTBlockCustom(AttentionBase):
         v_self: torch.Tensor,
         k_text: torch.Tensor,
         v_text: torch.Tensor,
-        k_t: torch.Tensor,
-        v_t: torch.Tensor,
         dropout_prob: float,
         text_mask: torch.Tensor | None = None,
         rope: RotaryPositionEmbedding3D | None = None,
+        self_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """3 次 SDPA + 共享 out_proj + 共享 FFN。
+        """2 次 SDPA + 共享 out_proj + 共享 FFN。
 
         q: [..., n_head, n_tokens, d_h]
         k_self/v_self: [..., n_kv_head, n_tokens, d_h]
         k_text/v_text: [..., n_kv_head, n_text, d_h]
-        k_t/v_t:       [..., n_kv_head, n_t, d_h]
         text_mask: None 或可广播到 [..., n_head, n_tokens, n_text] 的 mask
         rope: None 或 RotaryPositionEmbedding3D，只对 self 分支的 q/k 做 3D RoPE
+        self_mask: None 或可广播到 [..., n_head, n_tokens, n_tokens] 的 mask
+                   （可变长度 padding 时屏蔽无效 token 作为 key）
         -> [..., n_tokens, d_model]
         """
         # dims
@@ -311,7 +305,7 @@ class DiTBlockCustom(AttentionBase):
             q_self = q
             k_self_rot = k_self
         attn_self: torch.Tensor = self._sdpa_(
-            q_self, k_self_rot, v_self, dropout_prob
+            q_self, k_self_rot, v_self, dropout_prob, attn_mask=self_mask
         )
         attn_self = attn_self.transpose(-3, -2).reshape(
             *lead_dims, n_tokens, self.d_model
@@ -325,15 +319,9 @@ class DiTBlockCustom(AttentionBase):
             *lead_dims, n_tokens, self.d_model
         )
 
-        # 3) t 分支：q 看 t_tokens 的 k/v
-        attn_t: torch.Tensor = self._sdpa_(q, k_t, v_t, dropout_prob)
-        attn_t = attn_t.transpose(-3, -2).reshape(
-            *lead_dims, n_tokens, self.d_model
-        )
-
-        # 三个分支相加后共用同一个输出投影 -> 残差
+        # 两个分支相加后共用同一个输出投影 -> 残差
         attn_output: torch.Tensor = x + self.atten_out_proj(
-            attn_self + attn_text + attn_t
+            attn_self + attn_text
         )
 
         # attn_output norm
@@ -368,37 +356,59 @@ class DiTBlockCustom(AttentionBase):
             mask = mask.to(device=x.device)
         return mask
 
+    def _prepare_self_mask_(
+        self,
+        self_mask: torch.Tensor | None,
+        x: torch.Tensor,
+        n_tokens: int,
+    ) -> torch.Tensor | None:
+        """校验并规范化 self_mask：[B, n_tokens] -> [B, 1, 1, n_tokens]，bool。"""
+        if self_mask is None:
+            return None
+        mask: torch.Tensor = self_mask
+        if not mask.dtype.is_floating_point and mask.dtype != torch.bool:
+            mask = mask.bool()
+        if mask.shape[-1] != n_tokens:
+            raise ValueError(
+                f"self_mask last dim ({mask.shape[-1]}) must equal "
+                f"n_tokens ({n_tokens})"
+            )
+        if mask.ndim == 2:
+            mask = mask[:, None, None, :]
+        if mask.device != x.device:
+            mask = mask.to(device=x.device)
+        return mask
+
     def forward(
         self,
         x: torch.Tensor,
         text: torch.Tensor,
-        t_tokens: torch.Tensor,
         text_mask: torch.Tensor | None = None,
         rope: RotaryPositionEmbedding3D | None = None,
+        self_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """多分支 attention + 共享 FFN block。
 
         x:         [..., n_tokens, d_model]
         text:      [..., n_text, d_model]
-        t_tokens:  [..., n_t, d_model]
         text_mask: None 或 [..., n_text] 的 bool/int mask（True/1 = 保留），
                    也接受 [B, 1, 1, n_text]；只作用在 text 分支
         rope:      None 或 RotaryPositionEmbedding3D，
                    只对 self 分支的 q/k 做 3D RoPE
+        self_mask: None 或 [B, n_tokens] / [B, 1, 1, n_tokens]（True=有效 token），
+                   只作用在 self 分支（可变长度 padding 时屏蔽尾部 token）
         ->         [..., n_tokens, d_model]
         """
         # pre check
         self.pre_check_input_(x)
         self.pre_check_input_(text)
-        self.pre_check_input_(t_tokens)
 
-        # text mask
+        # text / self mask
         text_mask = self._prepare_text_mask_(text_mask, x, text.shape[-2])
+        self_mask = self._prepare_self_mask_(self_mask, x, x.shape[-2])
 
         # qkv
-        q, k_self, v_self, k_text, v_text, k_t, v_t = self.qkv_proj_(
-            x, text, t_tokens
-        )
+        q, k_self, v_self, k_text, v_text = self.qkv_proj_(x, text)
 
         # attention and ffn output
         out = self._attn_block_(
@@ -408,11 +418,10 @@ class DiTBlockCustom(AttentionBase):
             v_self,
             k_text,
             v_text,
-            k_t,
-            v_t,
             dropout_prob=self.dropout_prob if self.training else 0.0,
             text_mask=text_mask,
             rope=rope,
+            self_mask=self_mask,
         )
 
         return out
@@ -422,9 +431,9 @@ class DiTBlockCustom(AttentionBase):
         self,
         x: torch.Tensor,
         text: torch.Tensor,
-        t_tokens: torch.Tensor,
         text_mask: torch.Tensor | None = None,
         rope: RotaryPositionEmbedding3D | None = None,
+        self_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """多分支 attention + 共享 FFN block（推理，无梯度、无 dropout）。
 
@@ -433,13 +442,11 @@ class DiTBlockCustom(AttentionBase):
         # pre check
         self.pre_check_input_(x)
         self.pre_check_input_(text)
-        self.pre_check_input_(t_tokens)
 
         text_mask = self._prepare_text_mask_(text_mask, x, text.shape[-2])
+        self_mask = self._prepare_self_mask_(self_mask, x, x.shape[-2])
 
-        q, k_self, v_self, k_text, v_text, k_t, v_t = self.qkv_proj_(
-            x, text, t_tokens
-        )
+        q, k_self, v_self, k_text, v_text = self.qkv_proj_(x, text)
 
         out = self._attn_block_(
             x,
@@ -448,11 +455,10 @@ class DiTBlockCustom(AttentionBase):
             v_self,
             k_text,
             v_text,
-            k_t,
-            v_t,
             dropout_prob=0.0,
             text_mask=text_mask,
             rope=rope,
+            self_mask=self_mask,
         )
 
         return out

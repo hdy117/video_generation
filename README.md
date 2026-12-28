@@ -230,7 +230,9 @@ video_generation/
 │   ├── 02-latent-cache.md
 │   ├── 03-diffusion.md
 │   ├── 04-training.md
-│   └── 05-results.md
+│   ├── 05-results.md
+│   ├── 06-suggestions.md       # 生成质量诊断与改进建议（2026-12-27）
+│   └── 07-data.md              # 训练/测试数据说明（可变长度 T=4k+1，2026-12-27）
 ├── proto/
 │   └── vg_config.proto     # config schema（data / latent cache / model / training）
 ├── configs/
@@ -243,13 +245,28 @@ video_generation/
 │   └── train_dit_smoke.json    # 4 步 smoke 训练配置
 ├── experiments/                # 每个实验一对同名 json + py（规范见 §6「实验规范」）
 │   ├── exp_001_dit_custom_overfit_clip8_bs8_2k.json
-│   └── exp_001_dit_custom_overfit_clip8_bs8_2k.py
+│   ├── exp_001_dit_custom_overfit_clip8_bs8_2k.py
+│   ├── exp_002_dit_custom_full_bs48_20k_lr3e4.json
+│   ├── exp_002_dit_custom_full_bs48_20k_lr3e4.py
+│   ├── exp_003_dit_custom_full_d768_h12_kv6_bs64_8k.json
+│   ├── exp_003_dit_custom_full_d768_h12_kv6_bs64_8k.py
+│   ├── exp_004_dit_custom_full_d768_h12_kv6_bs128_6k_t50.json
+│   ├── exp_004_dit_custom_full_d768_h12_kv6_bs128_6k_t50.py
+│   ├── exp_005_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_bs16_2500.json
+│   ├── exp_005_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_bs16_2500.py
+│   ├── exp_006_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_4000.json
+│   ├── exp_006_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_4000.py
+│   ├── exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000.json
+│   ├── exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000.py
+│   ├── exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000.json
+│   └── exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000.py
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
 │   ├── export_clips.py
 │   ├── bench.py
 │   ├── cache_latents.py
+│   ├── preprocess_train_all.py # train 全量可变长度 T=4k+1 预处理
 │   ├── gen_proto.py            # regenerate protobuf .py/.pyi
 │   ├── gen_configs.py          # generate configs/*.json from proto
 │   ├── train_dit.py
@@ -274,7 +291,7 @@ video_generation/
 │   │   ├── attention_guide.md  # self/cross attention 教学文档
 │   │   ├── dit_block.py        # DiTBlock（adaLN-Zero 调制）
 │   │   ├── dit.py              # DiT（patchify + blocks + unpatchify）
-│   │   ├── dit_block_custom.py # DiTBlockCustom（3 分支 SDPA + 共享 FFN）+ 3D RoPE
+│   │   ├── dit_block_custom.py # DiTBlockCustom（2 分支 SDPA + 共享 FFN）+ 3D RoPE
 │   │   ├── dit_custom.py       # DiTCustom（DiTBlockCustom + RoPE + unpatchify）
 │   │   ├── adaln_custom.py     # AdalnCustom
 │   │   ├── flow.py             # RectifiedFlow（插值 / velocity / MSE）
@@ -284,6 +301,7 @@ video_generation/
 │   │   ├── text_cache.py       # TextCache（text_embeds/mask/index）
 │   │   ├── latent_cache.py
 │   │   ├── preprocess.py
+│   │   ├── variable_train.py   # 可变长度 train 预处理（T=4k+1）
 │   │   └── captions.py
 │   ├── proto/                  # generated protobuf (do not edit)
 │   │   ├── vg_config_pb2.py
@@ -291,7 +309,7 @@ video_generation/
 │   ├── training/
 │   │   ├── trainer.py          # BaseTrainer (template method)
 │   │   ├── dit_trainer.py      # DiTTrainer（flow loss + EMA + checkpoint/resume）
-│   │   ├── evaluator.py        # DiTEvaluator（flow loss + 采样 + CLIPScore）
+│   │   ├── evaluator.py        # DiTEvaluator / run_full_eval / TrainingEvaluator / TestLossTracker
 │   │   └── ema.py
 │   ├── sampling/
 │   │   ├── euler.py
@@ -309,7 +327,7 @@ video_generation/
 │       ├── metrics.py          # CsvMetricsLogger / TensorBoardMetricsLogger / CompositeMetricsLogger / psnr / ssim
 │       ├── checkpoint.py       # TorchCheckpointStore
 │       └── seed.py             # seed_everything
-├── tests/                      # 326 个测试（python -m pytest tests/ -q）
+├── tests/                      # 355 个测试（python -m pytest tests/ -q）
 │   ├── test_config*.py         # JSON/proto 配置校验、互转、生成一致性
 │   ├── test_wan_vae.py / test_clip_text_encoder.py / test_latent_cache.py
 │   ├── test_transformer_fast.py / test_rolling_cache.py   # 注意力模块
@@ -373,8 +391,9 @@ pytest tests/ -q
 3. VAE：使用 frozen Wan2.1 VAE，不训练；用 `WanVaeAdapter` 在 8 clips 上做 encode→decode 重建检查（实测 160×120/49 帧 PSNR ≈ 34.9 dB，参考门槛 ≥ 24 dB）后才继续。
 4. Latent cache：检查均值/方差、无 NaN。
 5. DiT overfit 8 clips：loss 明显下降、能重建这 8 个 clip，才允许全量训练。
-6. 全量 DiT：每 5k steps 采样固定 prompt；记录 metrics。
-7. 评估：每类 canonical prompt 生成样本；CLIPScore + 人工检查。
+6. 全量 DiT：每 2k steps 自动 eval（覆盖全类、每类 1 视频 + flow loss + CLIPScore），记录 metrics
+   （详见下方「实验规范」）。
+7. 评估：训练后对 best checkpoint 与 final checkpoint 各单独 eval 一次；CLIPScore + 人工检查。
 
 **禁止跳过 overfit gate。**
 
@@ -389,25 +408,62 @@ pytest tests/ -q
 3. **输出目录**：`outputs/exp_<NNN>_<与文件名 stem 完全相同>/`，一个实验一个目录。
    `vg.experiment.run_experiment` 会强制校验 `output_dir == outputs/<config stem>`，不符合直接报错。
 4. **训练曲线**：所有训练入口（`train_dit.py` / 实验脚本）同时写 `metrics.csv` 和 `tensorboard/`
-   （tags：`loss` / `grad_norm` / `lr` / `step_time_s` / `peak_vram_mb`）。用启动脚本查看：
+   （tags：`loss` / `grad_norm` / `lr` / `step_time_s` / `peak_vram_mb`，以及评估产生的
+   `eval/loss` / `eval/clip_score` 与轻量 test loss 的 `test/loss`）。用启动脚本查看：
    - 所有实验：`scripts/tensorboard.sh`（等价 `tensorboard --logdir outputs --port 6006`，浏览器打开 http://localhost:6006）
    - 单个实验：`scripts/tensorboard.sh exp_<NNN>_<name>`（等价 `tensorboard --logdir outputs/exp_<NNN>_<name>/tensorboard`）
    - 换端口：`scripts/tensorboard.sh exp_<NNN>_<name> 6007`；远程访问：`BIND_ALL=1 scripts/tensorboard.sh`（`--bind_all`）。
-5. **复现信息**：实验输出目录下的 `experiment.json` 记录 config 路径、`arch`、`max_items`、`indices`、
-   steps/batch/seed 及训练结果摘要。
-6. **常用产物**：`checkpoints/step_*.pt`、`metrics.csv`、`tensorboard/`、`experiment.json`；
-   周期采样在 `samples/step_*/`，评估产物 `eval_report.json` / `eval_samples/*.mp4`。
-7. **新实验流程**：复制 `exp_001_*` 的 json + py → 改序号与主要配置名 → json 里 `run_name` 和
-   `output_dir` 都改成新文件名 stem → 在 py 里改 `ARCH` / `MAX_ITEMS` / `INDICES` 或超参 → 运行
+5. **评估规范（强制）**：
+   - 实验 JSON 必须设置 `eval_every: 2000`（高频评估实验允许 `200`，如 exp_007）、
+     `checkpoint_every: 2000`、`sample_every: 0`（`vg.experiment.run_experiment` 会校验；
+     每 2k 步保存 checkpoint `checkpoints/step_XXXX.pt`，视频由新 eval 生成）。
+   - **每 eval_every 步（默认 2k；exp_007 为每 200 步；以及最后一步）自动 eval 一次**：覆盖**训练集用到的类别**
+     （`dataset.class_indices`，全量实验即 51 类；smoke 子集如 exp_005–007 仅 5 类），每类 1 个视频
+     （canonical prompt，seed = `config.seed + class_index`，Euler 25 步、CFG guidance 4.0、
+     frozen Wan2.1 VAE 解码）；同时计算 test split 中这些类别的 flow loss（固定 seed，确定性可跨 step 比较）
+     和 CLIPScore 平均。输出 `evals/step_XXXXXX/{class_XX.mp4, report.json}` 与 `evals/history.json`，
+     并写 TensorBoard `eval/loss`、`eval/clip_score`。
+   - **best 判定**：只有总步数过半之后（`step > steps / 2`）的 eval 才参与 best 判定；以 **eval loss 最低**
+     为 best，保存 `checkpoints/best.pt` + `best.json`（更低的 eval loss 才覆盖）。总步数过半前的 eval
+     （包括正好 `step == steps / 2`）只出视频/指标，不参与 best。
+   - **训练后单独评估**：`run_experiment` 训练结束后自动对 **best checkpoint** 单独 eval 一次
+     （输出 `eval_best/`），再对 **final checkpoint** 单独 eval 一次（输出 `eval_final/`）；
+     两者均覆盖训练用到的类别、每类 1 个视频，并写 `report.json`（使用 checkpoint 的 `model` 权重，
+     与训练中周期 eval 一致）。
+   - **轻量 test loss（每 batch 一次）**：实验 JSON 设置 `test_loss_every: 1`、
+     `test_loss_samples: 0`（0 = 自动取与 `batch_size` 等大的固定均匀 test 子集；也可显式
+     设成 `batch_size`，`run_experiment` 会校验）。子集数据（latent / text_embed / text_mask）
+     以及固定的 x0/t/xt/target 在初始化时一次性搬到 **GPU 常驻**；之后每个训练 step 只做
+     一次 forward + MSE（不算视频 / CLIPScore，无 H2D），写 TensorBoard `test/loss` 与
+     `test_loss_history.json`。`test/loss` 是 batch_size 子集上的快速曲线（噪声略大于
+     `eval/loss`），`eval/loss` 仍是每次周期 eval 的 test split（训练类别对应的全部 test clip；
+     全量实验 1,635 条，5 类 smoke 子集 169 条）；二者并存。
+6. **复现信息**：实验输出目录下的 `experiment.json` 记录 config 路径、`arch`、`max_items`、`indices`、
+   steps/batch/seed，以及 `best_step` / `best_loss` / `best_checkpoint` / `eval_best` / `eval_final` 摘要。
+7. **常用产物**：`checkpoints/step_*.pt`（每 2k 步保存）、`checkpoints/best.pt`、`best.json`、`metrics.csv`、
+   `test_loss_history.json`、`tensorboard/`、`experiment.json`、`evals/step_*/`、`evals/history.json`、
+   `eval_best/`、`eval_final/`。
+8. **新实验流程**：复制 `exp_002_*` 的 json + py → 改序号与主要配置名 → json 里 `run_name` 和
+   `output_dir` 都改成新文件名 stem，并按「评估规范」设置 `eval_every: 2000`、
+   `checkpoint_every: 2000`、`sample_every: 0`、`test_loss_every: 1`、`test_loss_samples: 0`
+   （`exp_001`–`exp_004` 早于本规范/`test_loss`，保留原配置）→
+   在 py 里改 `ARCH` / `MAX_ITEMS` / `INDICES` 或超参 → 运行
    `PYTHONPATH=. python experiments/exp_<NNN>_<name>.py`。
 
 ## 7. 当前状态与下一步
 
-- 状态：数据阶段已实现（train 3,275 / test 1,222）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；adaLN 独立模块（`vg/models/adaln.py`）与 `DiTBlock`（adaLN-Zero）已实现；DiT 整体（`vg/models/dit.py`）、flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
-- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：3 分支 SDPA + 共享 FFN + 3D RoPE + unpatchify）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
+- 状态：数据阶段已实现（可变长度 T=4k+1、min 37 / max 121 帧；train 4,194 / test 1,635）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；adaLN 独立模块（`vg/models/adaln.py`）与 `DiTBlock`（adaLN-Zero）已实现；DiT 整体（`vg/models/dit.py`）、flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
+- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：2 分支 SDPA（self + text）+ 共享 FFN + 3D RoPE + unpatchify；t_embedding 直接加到 x_seq）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
 - 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。DiT 全量 60k 步在 ~41k 步发散（grad_norm 尖峰），最佳 checkpoint 为 `outputs/dit_flow/checkpoints/step_40000.pt`。
 - 实验：`exp_001_dit_custom_overfit_clip8_bs8_2k`（DiTCustom，28.7M 参数，B=8，2000 步，~0.12 s/step，peak VRAM 2.4 GB，输出 `outputs/exp_001_dit_custom_overfit_clip8_bs8_2k/`）：overfit loss 末段均值 0.165（DiT 对照 0.134），8-clip 重建 PSNR 13.20 / SSIM 0.387（DiT 对照 12.47 / 0.353），test flow loss 1.2704 / CLIPScore 0.2215。
-- 下一步：DiTCustom 8 个不同类别 overfit 对照（新开 `exp_002_*`）；DiT 从 `step_40000` resume 排查发散；或 DiTCustom 全量训练。
+- 实验：`exp_002_dit_custom_full_bs48_20k_lr3e4`（DiTCustom 全量，bs48、20k 步、lr 3e-4、warmup 200、cosine→eta_min 1e-5；常驻内存 + 4 worker 预取 + copy stream 异步 H2D，GPU 利用率 ~100%）在 step 10000 按用户要求停止（`checkpoints/step_10000.pt`）；按新评估规范全 51 类 eval：`eval_final/`（51 个 `class_XX.mp4` + `report.json`），**test flow loss 0.3023 / CLIPScore 0.2453**；因只到 10k 且仅此一次 eligible eval，best == final（`best.json` 已记录）。该实验训练阶段早于新规范（旧 5k/4 类采样、checkpoint_every 5000）；新规范（每 2k 步 eval + 存 ckpt、过半步后判 best、best/final 单独 eval）从下一次实验（如 `exp_003_*`）生效。
+- 实验：`exp_003_dit_custom_full_d768_h12_kv6_bs64_8k`（DiTCustom d768 / h12 / kv6 / 12 层 / 92.7M 参数，bs64、8k 步、lr 3e-4、warmup 300、cosine→eta_min 1e-5、grad_checkpoint=true；训练 4.06 h，step ~1.68 s，peak VRAM ~6.8 GB 含 eval）。全 51 类周期 eval：step 2k loss 0.3252 / CLIP 0.2331，4k 0.3036 / 0.2397，6k 0.2930 / 0.2478，**8k 0.2892 / 0.2502**；best = step 8000（`best.json`），`eval_best/` 与 `eval_final/` 已生成。
+- 实验：`exp_004_dit_custom_full_d768_h12_kv6_bs128_6k_t50`（bs=128、6k 步、`T_total=50`、92.83M 参数；训练 6.12 h，step ~3.6 s，peak VRAM ~11.0 GB 含 eval）。全 51 类周期 eval：step 2k loss 0.3149 / CLIP 0.2338，4k 0.2946 / 0.2462，**6k 0.2896 / 0.2484**；best = step 6000。
+- 实验：`exp_005_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_bs16_2500`（smoke：5 类 × 10 clips = 50 clips 子集；模型同 exp_004；bs=16、2500 步、warmup 200；27.5 min，step ~0.45 s 含每步 test loss，peak VRAM ~3.7 GB 含 eval）。`test_loss_history.json` 2500 条：16-clip 子集 `test/loss` 2.08 → ~0.47（1k）后回升到 0.586（2.5k，过拟合 50 clips，train loss 0.253）；全 51 类 eval：step 2k loss 0.5650 / CLIP 0.2160，2.5k 0.5800 / 0.2161；best = step 2000，`eval_best/` 与 `eval_final/` 已生成。新规范链路（每步 test loss GPU 常驻、每 2k eval/ckpt、过半步判 best、best/final 单独 eval）全部验证通过。
+- 实验：`exp_006_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_4000`（基于 exp_005；patch 1×2×2 → **1×1×1**，tokens 1040→3900，steps 4000；总 3.29 h，训练 2.39 h + 4 次全类 eval ~0.9 h（3900 tokens 使单次 51 类 eval 明显变慢），step ~2.0 s，peak VRAM 6.4 GB 含 eval）。16-clip test 子集每步 `test/loss`：2.00 → 最低 ~0.40（1k–1.5k）→ 0.653（4k，过拟合更快）；全 51 类 eval：step 2k **0.4887 / 0.2194**，4k 0.6455 / 0.2138；best = step 4000（step 2k == steps/2 不参与 best）。对比 exp_005（2k: 0.5650 / 0.2160）：patch1x1 在 2k 时全量 test loss 明显更低（0.4887 vs 0.5650），但 4k 过拟合更重。
+- 实验：`exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 t50 patch1×1×1、bs16、4000 步、warmup 200；n_layer 12→21，161.9M 参数；使用更新后可变长度数据最长 121 帧 / latent 31 帧 → tokens 9300；`eval_every=200` 每 200 步全类 eval 一次，`checkpoint_every=2000`；实测 step ~20.4s + 每步 test_loss ~6s、peak VRAM 13.6 GB）。注：首次运行在 step 200 eval 后因 VAE/CLIP 常驻显存导致下一步 OOM；已修复（eval 前向使用与训练一致的 bf16 autocast，单次全类 eval 63 min → ~16 min；eval 后释放 VAE/CLIP 显存）。按用户要求在 step 4 停止并保存 `checkpoints/step_4.pt`；随后按用户要求从 `step_4.pt` resume，总步数改为 2000（JSON `resume_from` 指向 `step_4.pt`、`steps=2000`）；eval 仅覆盖训练用到的 5 类（5 个视频 + 169 条 test clip flow loss），`eval_every=200`、`checkpoint_every=2000`。后于 step 131 按用户要求再次停止（`metrics.csv` / `test_loss_history.json` 记到 step 131：train loss 0.874，末 50 步均值 ~0.9；test/loss 0.903；尚未到 step 200 首次 eval，也未到 step 2000 保存点，checkpoint 仍只有 `step_4.pt`）。
+- 进行中：`exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 12 层 t50 patch1×1×1、bs16、warmup 200、lr 3e-4；当前 2 分支 SDPA + t_embedding 用 torch.cat 作为额外 token 拼到 x_seq 前面；latent_frames=31 → tokens 9300，85.5M 参数；steps=1000、`checkpoint_every=500`（step 500 / 1000 保存 ckpt）、`eval_every=2000`（step 1000 触发一次 5 类 eval）、每步 test loss；实测 ~11.7 s/step + ~3 s test loss、peak VRAM ~10.2 GB，预计训练 ~4 h）。
+- 下一步：`exp_007` 若续跑可从 `checkpoints/step_4.pt` resume；`exp_008` 跑完后与 exp_006 对比（2 分支 + cat t token + latent31 在 50-clip smoke 子集上的 test loss / CLIP / FVD）；DiT 从 `step_40000` resume 排查发散。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考
@@ -415,3 +471,5 @@ pytest tests/ -q
 - `docs/design.md`：完整设计与公式。
 - `docs/plan.md`：实现计划与验收标准。
 - `docs/04-training.md`：超参、显存、排错。
+- `docs/06-suggestions.md`：exp_001–exp_006 质量诊断（FVD/KID/可视化）与后续改进/实验建议。
+- `docs/07-data.md`：训练/测试数据说明（raw → processed → latent/text cache、可变长度 T=4k+1、统计与用法）。

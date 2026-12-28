@@ -470,3 +470,80 @@ def test_pipeline_rejects_missing_captions(
         LatentCachePipeline(
             config, vae=tiny_vae, text_encoder=text_encoder
         ).run()
+
+
+def test_pipeline_variable_lengths_padding_and_lengths_file(
+    tmp_path: Path, tiny_clip_dir: Path, tiny_vae: WanVaeAdapter
+) -> None:
+    if not WAN_VAE_MODULE_PATH.is_file():
+        pytest.skip("Wan2.1 source tree not available")
+    source_dir = tmp_path / "var_source"
+    source_dir.mkdir()
+    rng = np.random.default_rng(0)
+    # 最大 5 帧（4k+1），3 条：T=5, T=1, T=5
+    clips = rng.integers(0, 256, size=(3, 5, HEIGHT, WIDTH, 3), dtype=np.uint8)
+    np.save(source_dir / "train.npy", clips)
+    np.save(source_dir / "train_labels.npy", np.arange(3, dtype=np.int64))
+    np.save(source_dir / "train_lengths.npy", np.asarray([5, 1, 5], dtype=np.int32))
+    (source_dir / "captions.json").write_text(
+        json.dumps(
+            {
+                "class_names": list(CLASS_NAMES),
+                "templates": [],
+                "prompts": {
+                    name: [f"prompt {j} for {name.lower()}" for j in range(7)]
+                    for name in CLASS_NAMES
+                },
+            }
+        )
+    )
+    output_dir = tmp_path / "var_cache"
+    config = LatentCacheConfig(
+        source_dir=source_dir,
+        output_dir=output_dir,
+        vae=WanVaeConfig(
+            vae_checkpoint=Path("unused.pth"),
+            vae_module_path=WAN_VAE_MODULE_PATH,
+            device="cpu",
+            dtype="float32",
+        ),
+        text=ClipTextConfig(
+            model_dir=tiny_clip_dir,
+            max_length=TEXT_MAX_LENGTH,
+            device="cpu",
+            dtype="float32",
+        ),
+        splits=("train",),
+        encode_frames=5,
+        batch_size=2,
+    )
+    text_encoder = ClipTextEncoder(
+        tiny_clip_dir, device="cpu", dtype=torch.float32, max_length=TEXT_MAX_LENGTH
+    )
+
+    report = LatentCachePipeline(
+        config, vae=tiny_vae, text_encoder=text_encoder
+    ).run()
+
+    assert report.split_counts == {"train": 3}
+    latents = np.load(output_dir / "latents_train.npy")
+    lengths = np.load(output_dir / "latent_lengths_train.npy")
+    assert latents.shape == (3, 16, 2, 1, 1)
+    assert lengths.tolist() == [2, 1, 2]
+    # 尾部 padding 帧为 0；有效帧匹配逐条直接编码
+    assert float(np.abs(latents[1, :, 1]).max()) == 0.0
+    for row, t_len in ((0, 5), (1, 1), (2, 5)):
+        video = (
+            torch.from_numpy(np.array(clips[row, :t_len]))
+            .permute(3, 0, 1, 2)
+            .float()
+            / 127.5
+            - 1.0
+        ).unsqueeze(0)
+        expected = tiny_vae.encode(video).half().numpy()[0]
+        l_len = (t_len - 1) // 4 + 1
+        np.testing.assert_allclose(
+            latents[row, :, :l_len], expected, atol=1e-3
+        )
+    meta = json.loads((output_dir / "cache_meta.json").read_text())
+    assert meta["latent_lengths_histograms"]["train"] == {"1": 1, "2": 2}

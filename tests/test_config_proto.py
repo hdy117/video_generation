@@ -60,6 +60,34 @@ def test_load_model_config_rejects_dim_not_divisible_by_heads(tmp_path: Path) ->
         load_model_config(path)
 
 
+def test_load_model_config_parses_n_kv_head(tmp_path: Path) -> None:
+    config = load_model_config(Path("configs/model_dit_d768_h12_kv6.json"))
+    assert config.dim == 768
+    assert config.num_heads == 12
+    assert config.n_kv_head == 6
+    assert config.num_layers == 12
+    # 缺省（旧配置）为 None
+    assert load_model_config(Path("configs/model_dit.json")).n_kv_head is None
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"num_heads": 12, "n_kv_head": 5}))
+    with pytest.raises(ValueError, match="n_kv_head"):
+        load_model_config(bad)
+
+
+def test_load_model_config_parses_t_total(tmp_path: Path) -> None:
+    config = load_model_config(Path("configs/model_dit_d768_h12_kv6_t50.json"))
+    assert config.t_total == 50
+    assert config.grad_checkpoint is True
+    # 缺省 t_total = 25
+    assert load_model_config(Path("configs/model_dit.json")).t_total == 25
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"t_total": 0}))
+    with pytest.raises(ValueError, match="t_total"):
+        load_model_config(bad)
+
+
 def test_load_training_config_from_repo_json() -> None:
     config = load_training_config(Path("configs/train_dit.json"))
 
@@ -86,7 +114,55 @@ def test_load_training_config_applies_defaults(tmp_path: Path) -> None:
     assert config.batch_size == 16
     assert config.precision == "bf16"
     assert config.lr_schedule == "cosine"
+    assert config.eta_min == 0.0
+    assert config.eval_every == 0
+    assert config.test_loss_every == 0
+    assert config.test_loss_samples == 0
     assert config.resume_from is None
+
+
+def test_load_training_config_parses_optional_eta_min(tmp_path: Path) -> None:
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps({"learning_rate": 3e-4, "eta_min": 1e-5}))
+
+    config = load_training_config(path)
+
+    assert config.eta_min == pytest.approx(1e-5)
+
+
+def test_load_training_config_rejects_eta_min_above_lr(tmp_path: Path) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"learning_rate": 3e-4, "eta_min": 1e-3}))
+
+    with pytest.raises(ValueError, match="eta_min"):
+        load_training_config(path)
+
+
+def test_load_training_config_parses_eval_every(tmp_path: Path) -> None:
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps({"eval_every": 2000}))
+    assert load_training_config(path).eval_every == 2000
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"eval_every": -1}))
+    with pytest.raises(ValueError, match="eval_every"):
+        load_training_config(bad)
+
+
+def test_load_training_config_parses_test_loss_fields(tmp_path: Path) -> None:
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps({"test_loss_every": 100, "test_loss_samples": 256}))
+    config = load_training_config(path)
+    assert config.test_loss_every == 100
+    assert config.test_loss_samples == 256
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"test_loss_every": -1}))
+    with pytest.raises(ValueError, match="test_loss_every"):
+        load_training_config(bad)
+    bad.write_text(json.dumps({"test_loss_samples": -1}))
+    with pytest.raises(ValueError, match="test_loss_samples"):
+        load_training_config(bad)
 
 
 def test_load_training_config_parses_optional_resume_path(tmp_path: Path) -> None:

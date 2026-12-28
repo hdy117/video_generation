@@ -131,3 +131,70 @@ def test_latent_dataset_explicit_indices(tmp_path: Path) -> None:
     assert torch.equal(dataset[1]["latent"], full[1]["latent"])
     with pytest.raises(ValueError, match="out of range"):
         LatentDataset(data_dir, split="train", indices=[6])
+
+
+def test_dataset_and_text_cache_are_resident_in_memory(tmp_path: Path) -> None:
+    data_dir = _make_cache(tmp_path)
+    dataset = LatentDataset(data_dir, split="train")
+
+    # 常驻内存：不是 np.memmap
+    assert not isinstance(dataset._latents, np.memmap)
+    assert not isinstance(dataset.text_cache._embeds, np.memmap)
+    item = dataset[0]
+    assert item["latent"].dtype == torch.float32
+    assert item["text_embed"].dtype == torch.float32
+    assert item["text_mask"].dtype == torch.bool
+
+
+def test_dataset_reseed_makes_prompt_choice_reproducible(tmp_path: Path) -> None:
+    data_dir = _make_cache(tmp_path)
+    dataset = LatentDataset(data_dir, split="train", prompt_dropout=0.5, seed=7)
+
+    dataset.reseed(123)
+    first = [int(dataset[i]["text_row"]) for i in range(6)]
+    dataset.reseed(123)
+    second = [int(dataset[i]["text_row"]) for i in range(6)]
+    assert first == second
+
+
+def test_latent_dataset_labels_filter_and_class_indices(tmp_path: Path) -> None:
+    data_dir = _make_cache(tmp_path)
+    full = LatentDataset(data_dir, split="train")
+    # _make_cache: labels = i % 2 -> class 0 有 3 条、class 1 有 3 条
+    assert full.class_indices == (0, 1)
+
+    only_one = LatentDataset(data_dir, split="train", labels=[1])
+    assert len(only_one) == 3
+    assert only_one.class_indices == (1,)
+    assert [int(only_one[i]["label"]) for i in range(3)] == [1, 1, 1]
+    # 保留原始行顺序：对应 full 的 1,3,5
+    assert torch.equal(only_one[0]["latent"], full[1]["latent"])
+    assert torch.equal(only_one[1]["latent"], full[3]["latent"])
+
+    # labels 与 indices 组合时在 indices 子集内过滤
+    combo = LatentDataset(
+        data_dir, split="train", indices=[0, 1, 2, 3], labels=[1]
+    )
+    assert len(combo) == 2
+    assert [int(combo[i]["label"]) for i in range(2)] == [1, 1]
+
+    with pytest.raises(ValueError, match="labels filter"):
+        LatentDataset(data_dir, split="train", labels=[5])
+    with pytest.raises(ValueError, match="non-empty"):
+        LatentDataset(data_dir, split="train", labels=[])
+
+
+def test_latent_dataset_valid_frames_from_lengths_file(tmp_path: Path) -> None:
+    data_dir = _make_cache(tmp_path)
+    lengths = np.array([3, 2, 1, 3, 2, 1], dtype=np.int64)
+    np.save(data_dir / "latent_lengths_train.npy", lengths)
+
+    dataset = LatentDataset(data_dir, split="train", prompt_dropout=0.0, seed=0)
+    assert [int(dataset[i]["valid_frames"]) for i in range(6)] == [3, 2, 1, 3, 2, 1]
+    # test split 没有 lengths 文件 -> 全部按完整 latent 帧数
+    test_ds = LatentDataset(data_dir, split="test", prompt_dropout=0.0, seed=0)
+    assert int(test_ds[0]["valid_frames"]) == 3
+
+    np.save(data_dir / "latent_lengths_train.npy", np.array([4, 1, 1, 1, 1, 1]))
+    with pytest.raises(ValueError, match="latent lengths"):
+        LatentDataset(data_dir, split="train")

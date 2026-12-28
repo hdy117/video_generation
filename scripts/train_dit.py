@@ -46,7 +46,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="dit",
         choices=("dit", "dit_custom"),
-        help="模型架构：dit（默认，adaLN-Zero）或 dit_custom（3 分支 SDPA + 共享 FFN + RoPE）",
+        help="模型架构：dit（默认，adaLN-Zero）或 dit_custom（2 分支 SDPA + 共享 FFN + RoPE）",
     )
     return parser.parse_args()
 
@@ -74,7 +74,7 @@ def main() -> None:
     )
     wan_vae_config = (
         load_wan_vae_config(DEFAULT_WAN_VAE_CONFIG)
-        if config.sample_every > 0
+        if config.sample_every > 0 or config.eval_every > 0
         else None
     )
     trainer = build_dit_trainer(

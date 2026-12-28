@@ -44,7 +44,9 @@ from vg.sampling.euler import EulerSampler
 from vg.sampling.periodic import PeriodicSampler
 from vg.training.dit_trainer import DiTTrainer
 from vg.training.ema import EMA
+from vg.training.evaluator import TestLossTracker, TrainingEvaluator
 from vg.utils.checkpoint import TorchCheckpointStore
+from vg.utils.dtypes import resolve_autocast_dtype
 from vg.utils.metrics import (
     CompositeMetricsLogger,
     CsvMetricsLogger,
@@ -157,37 +159,32 @@ def build_dit(config: ModelConfig) -> DiT:
 
 
 def build_dit_custom(config: ModelConfig) -> DiTCustom:
-    """按 ModelConfig 构造 DiTCustom（3 分支 SDPA + 共享 FFN + 3D RoPE）。
+    """按 ModelConfig 构造 DiTCustom（2 分支 SDPA + 共享 FFN + 3D RoPE）。
 
-    DiTCustom 的 patch 几何固定为 Wan2.1 latent 的 16×13×15×20 / patch 1×2×2，
-    配置里其它几何参数直接报错，避免静默训练错形状。
+    几何参数（in_channels / patch_size / latent_shape）来自 ModelConfig：
+    默认 patch 1×2×2（token 网格 13×8×10=1040）；patch 1×1×1 时不下采样
+    （网格 13×15×20=3900，patch_dim 16）。
     """
     if not float(config.mlp_ratio).is_integer():
         raise ValueError(
             f"DiTCustom requires integer mlp_ratio (ffn_factor), got {config.mlp_ratio}"
         )
-    geometry: tuple[tuple[object, object, str], ...] = (
-        (config.in_channels, 16, "in_channels"),
-        (config.latent_frames, 13, "latent_frames"),
-        (config.latent_height, 15, "latent_height"),
-        (config.latent_width, 20, "latent_width"),
-        (
-            (config.patch_size_t, config.patch_size_h, config.patch_size_w),
-            (1, 2, 2),
-            "patch_size_t/h/w",
-        ),
-    )
-    for actual, expected, name in geometry:
-        if actual != expected:
-            raise ValueError(
-                f"DiTCustom requires {name}={expected}, got {actual}"
-            )
     return DiTCustom(
         d_model=config.dim,
         n_head=config.num_heads,
+        n_kv_head=config.n_kv_head,
         n_layer=config.num_layers,
         drop_out=config.dropout,
         ffn_factor=int(config.mlp_ratio),
+        grad_checkpoint=config.grad_checkpoint,
+        T_total=config.t_total,
+        in_channels=config.in_channels,
+        patch_size=(config.patch_size_t, config.patch_size_h, config.patch_size_w),
+        latent_shape=(
+            config.latent_frames,
+            config.latent_height,
+            config.latent_width,
+        ),
     )
 
 
@@ -220,9 +217,12 @@ def build_dit_optimizer(
 def build_dit_scheduler(
     optimizer: torch.optim.Optimizer, config: TrainingConfig
 ) -> torch.optim.lr_scheduler.LambdaLR:
-    """LR 调度：linear warmup（warmup_steps）后按 cosine / constant。"""
+    """LR 调度：linear warmup（warmup_steps）后按 cosine（衰减到 eta_min）/ constant。"""
     warmup: int = max(1, int(config.warmup_steps))
     total: int = max(1, int(config.steps))
+    base_lr: float = float(config.learning_rate)
+    # cosine 终值占比：progress=1 时 lr_lambda = eta_min / learning_rate
+    min_ratio: float = float(config.eta_min) / base_lr if base_lr > 0 else 0.0
 
     def lr_lambda(step: int) -> float:
         # step 从 0 开始（PyTorch LambdaLR 在第一次 optimizer.step 后调用）
@@ -232,7 +232,8 @@ def build_dit_scheduler(
             return 1.0
         progress: float = float(step - warmup) / float(max(1, total - warmup))
         progress = min(max(progress, 0.0), 1.0)
-        return 0.5 * (1.0 + math.cos(math.pi * progress))
+        cosine: float = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
@@ -245,6 +246,7 @@ def build_latent_dataset(
     seed: int = 0,
     max_items: int | None = None,
     indices: Sequence[int] | None = None,
+    labels: Sequence[int] | None = None,
 ) -> LatentDataset:
     """构造只读 latent/text cache 的数据集。"""
     return LatentDataset(
@@ -254,6 +256,7 @@ def build_latent_dataset(
         seed=seed,
         max_items=max_items,
         indices=indices,
+        labels=labels,
     )
 
 
@@ -268,13 +271,19 @@ def build_dit_trainer(
     sample_steps: int = 25,
     guidance_scale: float = 4.0,
     arch: str = "dit",
+    eval_class_indices: Sequence[int] | None = None,
+    clip_model_dir: Path = Path("ckpt/clip-vit-base-patch32"),
+    eval_loss_batch_size: int = 8,
 ) -> DiTTrainer:
     """按训练配置装配 DiTTrainer（model / optimizer / scheduler / EMA / flow / logger / checkpoint）。
 
     arch: 'dit'（默认）或 'dit_custom'。
 
-    当 config.sample_every > 0 且提供 wan_vae_config 时，注入 PeriodicSampler：
-    每 sample_every 步用固定 prompt 采样并写 outputs/{run}/samples/step_*/。
+    - config.sample_every > 0 且提供 wan_vae_config：注入 PeriodicSampler（旧采样回调）
+    - config.eval_every > 0 且提供 wan_vae_config：注入 TrainingEvaluator
+      （全类 1 视频/类 + test flow loss + CLIPScore，写 output_dir/evals/step_*/）
+    - config.test_loss_every > 0：注入轻量 TestLossTracker（只算 test flow loss，
+      写 TensorBoard `test/loss` 与 output_dir/test_loss_history.json）
     """
     model: nn.Module = build_model(model_config, arch).to(device)
     optimizer = build_dit_optimizer(model, config)
@@ -283,10 +292,13 @@ def build_dit_trainer(
     flow: RectifiedFlow = build_flow()
     output_dir: Path = Path(config.output_dir)
     # CSV + TensorBoard 双写（TensorBoard 曲线：output_dir/tensorboard）
+    tb_logger: TensorBoardMetricsLogger = TensorBoardMetricsLogger(
+        output_dir / "tensorboard"
+    )
     metrics_logger: CompositeMetricsLogger = CompositeMetricsLogger(
         [
             CsvMetricsLogger(output_dir / "metrics.csv"),
-            TensorBoardMetricsLogger(output_dir / "tensorboard"),
+            tb_logger,
         ]
     )
     checkpoint: TorchCheckpointStore = TorchCheckpointStore(
@@ -306,6 +318,85 @@ def build_dit_trainer(
             seed=config.seed,
             device=device,
         )
+    # eval / 轻量 test loss 共用同一份 test split 数据集；
+    # 只取训练用到的类别（与训练集类别一致），不再每次全量 51 类
+    eval_classes: tuple[int, ...] = (
+        tuple(int(index) for index in eval_class_indices)
+        if eval_class_indices is not None
+        else dataset.class_indices
+    )
+    test_dataset: LatentDataset | None = None
+    if config.eval_every > 0 or config.test_loss_every > 0:
+        test_dataset = build_latent_dataset(
+            config.data_dir,
+            split="test",
+            prompt_dropout=0.0,
+            seed=config.seed,
+            labels=eval_classes,
+        )
+    on_eval: TrainingEvaluator | None = None
+    if config.eval_every > 0:
+        if wan_vae_config is None:
+            raise ValueError(
+                "eval_every > 0 requires wan_vae_config (for video decoding)"
+            )
+        if test_dataset is None:
+            raise ValueError("test_dataset is required when eval_every > 0")
+        vae_config: WanVaeConfig = wan_vae_config
+        eval_autocast: torch.dtype | None = (
+            resolve_autocast_dtype(config.precision)
+            if device.type == "cuda"
+            else None
+        )
+        on_eval = TrainingEvaluator(
+            model=model,
+            flow=flow,
+            sampler=build_euler_sampler(
+                num_steps=sample_steps, guidance_scale=guidance_scale
+            ),
+            test_dataset=test_dataset,
+            output_dir=output_dir / "evals",
+            vae_factory=lambda: build_wan_vae(vae_config),
+            clip_factory=lambda: build_clip_image_encoder(
+                clip_model_dir, device=str(device), dtype=torch.bfloat16
+            ),
+            class_indices=eval_classes,
+            seed=config.seed,
+            loss_batch_size=eval_loss_batch_size,
+            device=device,
+            tb_logger=tb_logger,
+            autocast_dtype=eval_autocast,
+        )
+    on_test_loss: TestLossTracker | None = None
+    if config.test_loss_every > 0:
+        if test_dataset is None:
+            raise ValueError(
+                "test_dataset is required when test_loss_every > 0"
+            )
+        # 规范：固定取与 batch_size 等大的 test 子集（显式 >0 可覆盖）
+        test_loss_num_samples: int = (
+            config.test_loss_samples
+            if config.test_loss_samples > 0
+            else config.batch_size
+        )
+        test_loss_autocast: torch.dtype | None = None
+        if device.type == "cuda" and config.precision != "fp32":
+            test_loss_autocast = (
+                torch.bfloat16
+                if config.precision == "bf16"
+                else torch.float16
+            )
+        on_test_loss = TestLossTracker(
+            model=model,
+            flow=flow,
+            test_dataset=test_dataset,
+            output_dir=output_dir,
+            seed=config.seed,
+            num_samples=test_loss_num_samples,
+            device=device,
+            tb_logger=tb_logger,
+            autocast_dtype=test_loss_autocast,
+        )
     return DiTTrainer(
         config=config,
         model_config=model_config,
@@ -319,6 +410,8 @@ def build_dit_trainer(
         checkpoint=checkpoint,
         device=device,
         on_sample=on_sample,
+        on_eval=on_eval,
+        on_test_loss=on_test_loss,
     )
 
 
