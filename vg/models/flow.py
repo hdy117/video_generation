@@ -6,6 +6,13 @@ import torch
 import torch.nn.functional as F
 
 
+def timestep_to_index(t: torch.Tensor, t_total: int) -> torch.Tensor:
+    """把连续时间步 t ∈ [0, 1] 量化成离散索引 long [B]（0..t_total-1）。"""
+    if t_total <= 0:
+        raise ValueError(f"t_total must be positive, got {t_total}")
+    return (t.float() * t_total).long().clamp(0, t_total - 1)
+
+
 class RectifiedFlow:
     """Rectified flow：x_t = (1 - t) x_0 + t x_1，目标 velocity v = x_1 - x_0。
 

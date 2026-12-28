@@ -12,12 +12,11 @@ import torch
 from vg.config_types import ModelConfig, TrainingConfig
 from vg.data.dataset import LatentDataset
 from vg.factory import (
-    build_dit,
     build_dit_optimizer,
     build_dit_scheduler,
     build_flow,
+    build_model,
 )
-from vg.models.dit import DiT
 from vg.sampling.euler import EulerSampler
 from vg.training.dit_trainer import DiTTrainer
 from vg.training.ema import EMA
@@ -49,8 +48,8 @@ def _small_model_config() -> ModelConfig:
     return ModelConfig(
         in_channels=2,
         patch_size_t=1,
-        patch_size_h=2,
-        patch_size_w=2,
+        patch_size_h=1,
+        patch_size_w=1,
         dim=16,
         num_layers=1,
         num_heads=2,
@@ -60,9 +59,14 @@ def _small_model_config() -> ModelConfig:
         latent_height=4,
         latent_width=4,
         pad_to_patch_multiple=True,
-        text_dim=8,
+        text_dim=512,
         text_max_length=4,
+        t_total=25,
     )
+
+
+def _build_model(config: ModelConfig) -> torch.nn.Module:
+    return build_model(config, "dit_custom")
 
 
 def _make_dataset(tmp_path: Path, num_items: int = 6) -> LatentDataset:
@@ -75,7 +79,7 @@ def _make_dataset(tmp_path: Path, num_items: int = 6) -> LatentDataset:
     np.save(data_dir / "train_labels.npy", labels)
     np.save(data_dir / "latents_test.npy", latents)
     np.save(data_dir / "test_labels.npy", labels)
-    embeds = rng.standard_normal((5, 4, 8)).astype(np.float16)
+    embeds = rng.standard_normal((5, 4, 512)).astype(np.float16)
     mask = np.ones((5, 4), dtype=np.uint8)
     mask[:, 2:] = 0
     np.save(data_dir / "text_embeds.npy", embeds)
@@ -121,7 +125,7 @@ def _build_trainer(
     dataset = dataset or _make_dataset(tmp_path)
     model_config = _small_model_config()
     torch.manual_seed(0)
-    model = build_dit(model_config)
+    model = _build_model(model_config)
     optimizer = build_dit_optimizer(model, config)
     scheduler = build_dit_scheduler(optimizer, config)
     logger = FakeMetricsLogger()
@@ -207,7 +211,7 @@ def test_trainer_cosine_schedule_eta_min(tmp_path: Path) -> None:
     config = _training_config(
         tmp_path, steps=5, warmup_steps=1, learning_rate=3e-4, eta_min=1e-5
     )
-    optimizer = build_dit_optimizer(build_dit(_small_model_config()), config)
+    optimizer = build_dit_optimizer(_build_model(_small_model_config()), config)
     scheduler = build_dit_scheduler(optimizer, config)
     lrs: list[float] = []
     for _ in range(5):
@@ -231,7 +235,7 @@ def test_trainer_rejects_dataset_smaller_than_batch(tmp_path: Path) -> None:
 
 def test_trainer_constant_schedule(tmp_path: Path) -> None:
     config = _training_config(tmp_path, lr_schedule="constant", warmup_steps=1, steps=3)
-    optimizer = build_dit_optimizer(build_dit(_small_model_config()), config)
+    optimizer = build_dit_optimizer(_build_model(_small_model_config()), config)
     scheduler = build_dit_scheduler(optimizer, config)
     lrs: list[float] = []
     for _ in range(3):
@@ -438,7 +442,7 @@ def test_psnr_and_ssim_identity_and_range() -> None:
 def test_evaluator_flow_loss_and_sample_without_vae(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
     model_config = _small_model_config()
-    model = build_dit(model_config).eval()
+    model = _build_model(model_config).eval()
     evaluator = DiTEvaluator(
         model,
         build_flow(),
@@ -460,7 +464,7 @@ def test_evaluator_flow_loss_and_sample_without_vae(tmp_path: Path) -> None:
 
 def test_evaluator_sample_class_rejects_bad_class(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config()).eval()
+    model = _build_model(_small_model_config()).eval()
     evaluator = DiTEvaluator(
         model, build_flow(), EulerSampler(num_steps=2, guidance_scale=1.0)
     )
@@ -471,7 +475,7 @@ def test_evaluator_sample_class_rejects_bad_class(tmp_path: Path) -> None:
 
 def test_evaluator_with_fake_vae_and_clip(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config()).eval()
+    model = _build_model(_small_model_config()).eval()
 
     class _FakeVae:
         def decode(self, latent: torch.Tensor) -> torch.Tensor:
@@ -605,7 +609,7 @@ def test_trainer_eval_hook_runs_on_final_step(tmp_path: Path) -> None:
 
 def test_evaluator_flow_loss_full_deterministic(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config()).eval()
+    model = _build_model(_small_model_config()).eval()
     evaluator = DiTEvaluator(
         model, build_flow(), EulerSampler(num_steps=2, guidance_scale=1.0)
     )
@@ -619,7 +623,7 @@ def test_evaluator_flow_loss_full_deterministic(tmp_path: Path) -> None:
 
 def test_training_evaluator_all_classes_history_and_tb(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config()).eval()
+    model = _build_model(_small_model_config()).eval()
     tb_rows = FakeMetricsLogger()
     evaluator = TrainingEvaluator(
         model,
@@ -657,7 +661,7 @@ def test_training_evaluator_releases_factory_modules_after_eval(
 ) -> None:
     """factory 创建的 VAE/CLIP 评估后释放，下次 eval 重新创建，避免常驻显存 OOM。"""
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config()).eval()
+    model = _build_model(_small_model_config()).eval()
     vae_calls: list[int] = []
     clip_calls: list[int] = []
 
@@ -694,7 +698,7 @@ def test_training_evaluator_releases_factory_modules_after_eval(
 def test_evaluate_checkpoint_writes_report(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
     model_config = _small_model_config()
-    model = build_dit(model_config)
+    model = _build_model(model_config)
     store = TorchCheckpointStore(tmp_path / "ckpt")
     checkpoint_path = store.save({"step": 7, "model": model.state_dict()}, 7)
 
@@ -702,7 +706,7 @@ def test_evaluate_checkpoint_writes_report(tmp_path: Path) -> None:
         checkpoint_path,
         tmp_path / "eval_best",
         model_config=model_config,
-        arch="dit",
+        arch="dit_custom",
         test_dataset=dataset,
         vae=_FakeVae(),  # type: ignore[arg-type]
         clip=_FakeClip(),  # type: ignore[arg-type]
@@ -740,7 +744,7 @@ def test_trainer_test_loss_hook_interval_and_final(tmp_path: Path) -> None:
 
 def test_test_loss_tracker_history_tb_and_subset(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config())
+    model = _build_model(_small_model_config())
     model.train()
     tb_rows = FakeMetricsLogger()
     tracker = TestLossTracker(
@@ -783,7 +787,7 @@ def test_test_loss_tracker_history_tb_and_subset(tmp_path: Path) -> None:
 
 def test_flow_loss_full_with_indices_subset(tmp_path: Path) -> None:
     dataset = _make_dataset(tmp_path)
-    model = build_dit(_small_model_config()).eval()
+    model = _build_model(_small_model_config()).eval()
     evaluator = DiTEvaluator(
         model, build_flow(), EulerSampler(num_steps=2, guidance_scale=1.0)
     )
@@ -815,7 +819,7 @@ def test_factory_eval_uses_training_classes_only(tmp_path: Path) -> None:
     np.save(data_dir / "train_labels.npy", train_labels)
     np.save(data_dir / "latents_test.npy", latents)
     np.save(data_dir / "test_labels.npy", test_labels)
-    embeds = rng.standard_normal((7, 4, 8)).astype(np.float16)
+    embeds = rng.standard_normal((7, 4, 512)).astype(np.float16)
     mask = np.ones((7, 4), dtype=np.uint8)
     np.save(data_dir / "text_embeds.npy", embeds)
     np.save(data_dir / "text_mask.npy", mask)

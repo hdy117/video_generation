@@ -44,9 +44,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--arch",
         type=str,
-        default="dit",
-        choices=("dit", "dit_custom"),
-        help="模型架构：dit（默认，adaLN-Zero）或 dit_custom（2 分支 SDPA + 共享 FFN + RoPE）",
+        default="dit_custom",
+        choices=("dit_custom",),
+        help="模型架构（目前只有 dit_custom：2 分支 SDPA + 共享 FFN + RoPE）",
     )
     return parser.parse_args()
 

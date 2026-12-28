@@ -68,14 +68,16 @@ class PeriodicSampler:
 
     def _latent_shape(self) -> tuple[int, ...]:
         config = getattr(self.model, "config", None)
-        if config is None:
-            raise ValueError("model must expose a .config (ModelConfig)")
-        return (
-            int(config.in_channels),
-            int(config.latent_frames),
-            int(config.latent_height),
-            int(config.latent_width),
-        )
+        if config is not None:
+            return (
+                int(config.in_channels),
+                int(config.latent_frames),
+                int(config.latent_height),
+                int(config.latent_width),
+            )
+        if hasattr(self.model, "in_channels") and hasattr(self.model, "latent_shape"):
+            return (int(self.model.in_channels), *map(int, self.model.latent_shape))
+        raise ValueError("model must expose latent shape (in_channels / latent_shape)")
 
     @torch.no_grad()
     def __call__(self, step: int) -> list[Path]:

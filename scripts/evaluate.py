@@ -76,9 +76,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--arch",
         type=str,
-        default="dit",
-        choices=("dit", "dit_custom"),
-        help="模型架构：dit（默认）或 dit_custom（需与训练时一致）",
+        default="dit_custom",
+        choices=("dit_custom",),
+        help="模型架构（目前只有 dit_custom）",
     )
     return parser.parse_args()
 

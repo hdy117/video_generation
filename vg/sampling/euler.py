@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from vg.models.flow import timestep_to_index
 from vg.sampling.cfg import apply_cfg
 
 
@@ -53,10 +54,16 @@ class EulerSampler:
 
         x: torch.Tensor = noise
         dt: float = 1.0 / self.num_steps
+        t_total = getattr(model, "T_total", None)
         for index in range(self.num_steps):
             t_value: float = index * dt
-            t: torch.Tensor = torch.full(
+            t_float: torch.Tensor = torch.full(
                 (batch,), t_value, device=noise.device, dtype=torch.float32
+            )
+            t: torch.Tensor = (
+                timestep_to_index(t_float, t_total)
+                if t_total is not None
+                else t_float
             )
             if use_cfg:
                 assert uncond_embeds is not None

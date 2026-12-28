@@ -32,7 +32,6 @@ from vg.data.selection import DurationSelector
 from vg.data.dataset import LatentDataset
 from vg.models.clip_image_encoder import ClipImageEncoder
 from vg.models.clip_text_encoder import ClipTextEncoder
-from vg.models.dit import DiT
 from vg.models.dit_custom import DiTCustom
 from vg.models.flow import RectifiedFlow
 from vg.models.wan_vae import (
@@ -153,11 +152,6 @@ def build_data_preprocessor(config: DataConfig) -> PreprocessPipeline:
     )
 
 
-def build_dit(config: ModelConfig) -> DiT:
-    """按 ModelConfig 构造 DiT（patchify + adaLN-Zero blocks + unpatchify）。"""
-    return DiT(config)
-
-
 def build_dit_custom(config: ModelConfig) -> DiTCustom:
     """按 ModelConfig 构造 DiTCustom（2 分支 SDPA + 共享 FFN + 3D RoPE）。
 
@@ -188,13 +182,11 @@ def build_dit_custom(config: ModelConfig) -> DiTCustom:
     )
 
 
-def build_model(config: ModelConfig, arch: str = "dit") -> nn.Module:
-    """按架构名构造模型：'dit'（默认）或 'dit_custom'。"""
-    if arch == "dit":
-        return build_dit(config)
+def build_model(config: ModelConfig, arch: str = "dit_custom") -> nn.Module:
+    """按架构名构造模型：目前只有 'dit_custom'（DiTCustom）。"""
     if arch == "dit_custom":
         return build_dit_custom(config)
-    raise ValueError(f"unknown arch '{arch}'; expected 'dit' or 'dit_custom'")
+    raise ValueError(f"unknown arch '{arch}'; expected 'dit_custom'")
 
 
 def build_flow() -> RectifiedFlow:
@@ -270,14 +262,14 @@ def build_dit_trainer(
     sample_class_indices: Sequence[int] = (0, 6, 33, 45),
     sample_steps: int = 25,
     guidance_scale: float = 4.0,
-    arch: str = "dit",
+    arch: str = "dit_custom",
     eval_class_indices: Sequence[int] | None = None,
     clip_model_dir: Path = Path("ckpt/clip-vit-base-patch32"),
     eval_loss_batch_size: int = 8,
 ) -> DiTTrainer:
     """按训练配置装配 DiTTrainer（model / optimizer / scheduler / EMA / flow / logger / checkpoint）。
 
-    arch: 'dit'（默认）或 'dit_custom'。
+    arch: 目前只有 'dit_custom'。
 
     - config.sample_every > 0 且提供 wan_vae_config：注入 PeriodicSampler（旧采样回调）
     - config.eval_every > 0 且提供 wan_vae_config：注入 TrainingEvaluator

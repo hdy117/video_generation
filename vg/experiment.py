@@ -50,7 +50,7 @@ EXPERIMENT_NAME_PATTERN: re.Pattern[str] = re.compile(r"^exp_(\d{3,})_[a-z0-9_]+
 # 周期采样/评估解码用 frozen Wan2.1 VAE 配置与 CLIP 目录
 DEFAULT_WAN_VAE_CONFIG: Path = Path("configs/wan_vae.json")
 DEFAULT_CLIP_MODEL_DIR: Path = Path("ckpt/clip-vit-base-patch32")
-SUPPORTED_ARCHS: tuple[str, ...] = ("dit", "dit_custom")
+SUPPORTED_ARCHS: tuple[str, ...] = ("dit_custom",)
 # 实验规范要求的评估 / checkpoint 间隔（每 2k 步 eval 并保存 ckpt；
 # 高频评估实验允许每 200 步 eval，如 exp_007）
 REQUIRED_EVAL_EVERY: int = 2000
@@ -187,7 +187,7 @@ def validate_experiment_name(
 def run_experiment(
     config_path: Path | str,
     *,
-    arch: str = "dit",
+    arch: str = "dit_custom",
     max_items: int | None = None,
     indices: Sequence[int] | None = None,
     sample_class_indices: Sequence[int] = (0, 6, 33, 45),

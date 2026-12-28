@@ -19,8 +19,8 @@ from vg.config_types import ModelConfig, TrainingConfig
 from vg.data.dataset import LatentDataset
 from vg.interfaces.checkpoint import CheckpointStore
 from vg.interfaces.logger import MetricsLogger
-from vg.models.dit import DiT
-from vg.models.flow import RectifiedFlow
+from vg.models.dit_custom import DiTCustom
+from vg.models.flow import RectifiedFlow, timestep_to_index
 from vg.training.ema import EMA
 from vg.training.trainer import BaseTrainer
 from vg.utils import get_logger
@@ -57,7 +57,7 @@ class DiTTrainer(BaseTrainer):
         self,
         config: TrainingConfig,
         model_config: ModelConfig,
-        model: DiT,
+        model: DiTCustom,
         dataset: LatentDataset,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
@@ -77,7 +77,7 @@ class DiTTrainer(BaseTrainer):
                 f"batch_size={config.batch_size}"
             )
         self.model_config: ModelConfig = model_config
-        self.model: DiT = model
+        self.model: DiTCustom = model
         self.dataset: LatentDataset = dataset
         self.optimizer: torch.optim.Optimizer = optimizer
         self.scheduler: torch.optim.lr_scheduler.LRScheduler = scheduler
@@ -304,20 +304,24 @@ class DiTTrainer(BaseTrainer):
                 < valid_frames.to(self.device).unsqueeze(1)
             )  # [B, T_latent] bool
 
-        # 采样 x0 ~ N(0, I) 与 t ~ U[0, 1]
+        # 采样 x0 ~ N(0, I) 与 t ~ U[0, 1]；模型输入 T 为离散 long 索引
         x0: torch.Tensor = torch.randn_like(latent)
         t: torch.Tensor = self.flow.sample_timesteps(batch_size, self.device)
         xt: torch.Tensor = self.flow.interpolate(x0, latent, t)
         target: torch.Tensor = self.flow.velocity(x0, latent)
+        t_total = getattr(self.model, "T_total", None)
+        T: torch.Tensor = (
+            timestep_to_index(t, t_total) if t_total is not None else t
+        )
 
         self.optimizer.zero_grad(set_to_none=True)
         with self._autocast():
             if latent_mask is None:
-                pred: torch.Tensor = self.model(xt, t, text_embed, text_mask)
+                pred: torch.Tensor = self.model(xt, T, text_embed, text_mask)
                 loss: torch.Tensor = self.flow.loss(pred, target)
             else:
                 pred = self.model(
-                    xt, t, text_embed, text_mask, latent_mask=latent_mask
+                    xt, T, text_embed, text_mask, latent_mask=latent_mask
                 )
                 # masked MSE：只统计有效 latent 帧
                 diff: torch.Tensor = (pred.float() - target.float()) ** 2

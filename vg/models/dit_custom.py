@@ -1,29 +1,47 @@
+import math
+
 import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as checkpoint_fn
 
-from vg.config_types import ModelConfig
 from vg.models.dit_block_custom import DiTBlockCustom, RotaryPositionEmbedding3D
+
+
+def sinusoidal_timestep_embedding(
+    t: torch.Tensor, dim: int, *, max_period: float = 10000.0
+) -> torch.Tensor:
+    """正弦位置编码：把时间步 t [B]（float ∈ [0, 1] 或任意实数）编码成 [B, dim]。
+
+    dim 必须为偶数；前 dim/2 维是 sin，后 dim/2 维是 cos，频率按
+    max_period^(-2i/dim) 指数递减（Transformer 位置编码的经典形式）。
+    """
+    if dim <= 0 or dim % 2 != 0:
+        raise ValueError(f"dim must be a positive even number, got {dim}")
+    half: int = dim // 2
+    freqs: torch.Tensor = torch.exp(
+        -math.log(max_period)
+        * torch.arange(half, device=t.device, dtype=torch.float32)
+        / half
+    )
+    args: torch.Tensor = t.float().unsqueeze(-1) * freqs.unsqueeze(0)
+    return torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
 
 
 class DiTCustom(nn.Module):
     """DiT：patchify → DiTBlockCustom × n_layer（2 分支 SDPA + 共享 FFN）→ unpatchify。
 
-    x:         [B, 16, 13, 15, 20]       latent（Wan2.1 VAE 输出）
-    T:         [B] float ∈ [0, 1]        连续时间步（rectified flow）或
-               [B] int/long              离散时间步索引（0..T_total-1）
-    text:      [B, 77, 512]              CLIP 文本 embedding
-    text_mask: [B, 77]                   1/True = 有效 token，0/False = padding
-    ->         [B, 16, 13, 15, 20]       预测的 velocity（与输入同 shape）
+    x:         [B, in_channels, T, H, W]  latent（Wan2.1 VAE 输出）
+    T:         [B] long/int              离散时间步索引（0..T_total-1）
+    text:      [B, L, 512]               CLIP 文本 embedding
+    text_mask: [B, L]                    1/True = 有效 token，0/False = padding
+    ->         [B, in_channels, T, H, W] 预测的 velocity（与输入同 shape）
 
     patchify：Conv3d(kernel=stride=patch_size, padding=[0,pad_h,0])：
     - 默认 patch_size=1×2×2：H=15 上下各 pad 1，token 网格 13 × 8 × 10 = 1,040，patch dim 64
     - patch_size=1×1×1：无空间下采样（patch_dim 16），token 网格 13 × 15 × 20 = 3,900
-    t_embedding 作为额外的 leading token 用 torch.cat 拼到 x_seq 前面（不走 cross-attn），
-    blocks 之后丢弃该 token 再进输出头；
-    self 分支的 q/k 应用 3D RoPE（网格与 patchify 后 token 顺序一致，head dim = d_model // n_head；
-    leading t token 用零角度即恒等旋转）。
-    unpatchify：Linear(d_model → patch_dim) → reshape 回 patch 网格 → 裁掉 pad 行。
+    t_embedding（step t 的 sinusoidal 位置编码 + Linear 投影）作为额外 leading token
+    用 torch.cat 拼到 x_seq 前面（不走 cross-attn），blocks 之后丢弃该 token；
+    self 分支 q/k 应用 3D RoPE（t token 用零角度即恒等旋转）。
     """
 
     def __init__(
@@ -32,8 +50,6 @@ class DiTCustom(nn.Module):
         n_head: int = 8,
         n_kv_head: int | None = None,
         n_layer: int = 7,
-        is_causal: bool = False,
-        max_kv_cache: int = 0,
         drop_out: float = 0.1,
         ffn_factor: int = 4,
         T_total: int = 25,
@@ -43,59 +59,46 @@ class DiTCustom(nn.Module):
         latent_shape: tuple[int, int, int] = (13, 15, 20),
     ):
         super().__init__()
-
-        # pre check
-        if n_head <= 0:
-            raise ValueError("n_head must be greater than 0")
-        if n_kv_head is None:
-            # 缺省 n_kv_head = n_head（与 AttentionBase 一致；避免 n_head=6 时默认 8 不整除）
-            n_kv_head = n_head
+        if n_head <= 0 or n_layer <= 0 or d_model <= 0 or in_channels <= 0:
+            raise ValueError("n_head / n_layer / d_model / in_channels must be positive")
+        if T_total <= 0:
+            raise ValueError(f"T_total must be positive, got {T_total}")
+        n_kv_head = n_head if n_kv_head is None else n_kv_head
         if n_kv_head <= 0:
             raise ValueError("n_kv_head must be greater than 0")
-        if n_layer <= 0:
-            raise ValueError("n_layer must be greater than 0")
-        if d_model <= 0:
-            raise ValueError("d_model must be greater than 0")
-        if in_channels <= 0:
-            raise ValueError("in_channels must be greater than 0")
         if len(patch_size) != 3 or any(int(p) <= 0 for p in patch_size):
             raise ValueError(f"patch_size must be 3 positive ints, got {patch_size}")
         if len(latent_shape) != 3 or any(int(s) <= 0 for s in latent_shape):
-            raise ValueError(
-                f"latent_shape must be 3 positive ints, got {latent_shape}"
-            )
-        latent_t, latent_h, latent_w = (int(s) for s in latent_shape)
-        patch_t, patch_h, patch_w = (int(p) for p in patch_size)
-        if latent_t % patch_t != 0:
-            raise ValueError(
-                f"latent_frames ({latent_t}) must be divisible by "
-                f"patch_size_t ({patch_t})"
-            )
-        if latent_w % patch_w != 0:
-            raise ValueError(
-                f"latent_width ({latent_w}) must be divisible by "
-                f"patch_size_w ({patch_w})"
-            )
+            raise ValueError(f"latent_shape must be 3 positive ints, got {latent_shape}")
 
         self.d_model: int = d_model
         self.n_head: int = n_head
         self.n_kv_head: int = n_kv_head
         self.n_layer: int = n_layer
-        self.is_causal: bool = is_causal
-        self.max_kv_cache: int = max_kv_cache
         self.T_total: int = T_total
         self.grad_checkpoint: bool = grad_checkpoint
 
         # patchify / unpatchify 的几何参数（与 Conv3d 的 kernel / stride / padding 对应）
         self.in_channels: int = int(in_channels)
-        self.patch_size: tuple[int, int, int] = (patch_t, patch_h, patch_w)
-        self.latent_shape: tuple[int, int, int] = (latent_t, latent_h, latent_w)
+        self.patch_size: tuple[int, int, int] = tuple(int(p) for p in patch_size)  # type: ignore[assignment]
+        self.latent_shape: tuple[int, int, int] = tuple(int(s) for s in latent_shape)  # type: ignore[assignment]
+        latent_t, latent_h, latent_w = self.latent_shape
+        patch_t, patch_h, patch_w = self.patch_size
+        if latent_t % patch_t != 0:
+            raise ValueError(
+                f"latent_frames ({latent_t}) must be divisible by patch_size_t ({patch_t})"
+            )
+        if latent_w % patch_w != 0:
+            raise ValueError(
+                f"latent_width ({latent_w}) must be divisible by patch_size_w ({patch_w})"
+            )
+
         # Conv3d H 方向对称 padding：找最小 pad_h 使输出 patch 行覆盖 pad_h + H 行
         # （patch_h=2, H=15 -> pad_h=1, grid_h=8；patch_h=1 -> pad_h=0, grid_h=15）
         pad_h: int = 0
         while True:
-            grid_h_candidate: int = (latent_h + 2 * pad_h - patch_h) // patch_h + 1
-            if grid_h_candidate * patch_h >= pad_h + latent_h:
+            grid_h: int = (latent_h + 2 * pad_h - patch_h) // patch_h + 1
+            if grid_h * patch_h >= pad_h + latent_h:
                 break
             pad_h += 1
             if pad_h > patch_h:
@@ -103,41 +106,14 @@ class DiTCustom(nn.Module):
                     f"cannot pad latent_height={latent_h} for patch_h={patch_h}"
                 )
         self.pad_h: int = pad_h
-        self.patch_dim: int = (
-            self.in_channels
-            * self.patch_size[0]
-            * self.patch_size[1]
-            * self.patch_size[2]
-        )
-        # patchify 后的 token 网格 (T', H', W')：
-        #   T' = T // pt；H' = (H + 2*pad_h - ph) // ph + 1；W' = W // pw
+        self.patch_dim: int = self.in_channels * patch_t * patch_h * patch_w
         self.grid_shape: tuple[int, int, int] = (
             latent_t // patch_t,
-            grid_h_candidate,
+            grid_h,
             latent_w // patch_w,
         )
-        self.n_tokens: int = (
+        self.num_tokens: int = (
             self.grid_shape[0] * self.grid_shape[1] * self.grid_shape[2]
-        )
-        # DiTTrainer._setup 打印 tokens 时读取 num_tokens（与 DiT 保持一致）
-        self.num_tokens: int = self.n_tokens
-        # DiTEvaluator / PeriodicSampler 通过 model.config 读取 latent shape
-        self.config: ModelConfig = ModelConfig(
-            in_channels=self.in_channels,
-            patch_size_t=self.patch_size[0],
-            patch_size_h=self.patch_size[1],
-            patch_size_w=self.patch_size[2],
-            dim=self.d_model,
-            num_layers=self.n_layer,
-            num_heads=self.n_head,
-            mlp_ratio=float(ffn_factor),
-            dropout=float(drop_out),
-            latent_frames=self.latent_shape[0],
-            latent_height=self.latent_shape[1],
-            latent_width=self.latent_shape[2],
-            pad_to_patch_multiple=True,
-            text_dim=512,
-            text_max_length=77,
         )
 
         # dit blocks：每个 block 内 2 次 SDPA（self / text）+ 共享 1 个 FFN
@@ -152,8 +128,7 @@ class DiTCustom(nn.Module):
             for _ in range(self.n_layer)
         )
 
-        # 3D RoPE（self 分支的 q / k）：网格与 patchify 后的 token 顺序一致；
-        # prefix_tokens=1：x_seq 开头拼接的 t token 不参与旋转（恒等）
+        # 3D RoPE（self 分支的 q / k）：prefix_tokens=1 表示开头拼接的 t token 不旋转
         self.rope = RotaryPositionEmbedding3D(
             grid_shape=self.grid_shape,
             d_head=self.d_model // self.n_head,
@@ -169,94 +144,24 @@ class DiTCustom(nn.Module):
                 stride=list(self.patch_size),
                 padding=[0, self.pad_h, 0],
             ),
-            # nn.BatchNorm3d(
-            #     num_features=self.d_model
-            # ),  # AI suggest that I should remove this line of code
             nn.GELU(),
         )
 
-        # step t embedding
-        self.step_embedding_fn = nn.Embedding(
-            num_embeddings=self.T_total,
-            embedding_dim=self.d_model,
+        # step t 的正弦位置编码：离散索引 T -> ratio t/T_total -> sin/cos [B, d_model]
+        # 再用线性层投影（sinusoidal 固定频率，不参与训练；Linear 可训练）
+        self.step_embedding_proj = nn.Linear(
+            in_features=self.d_model, out_features=self.d_model
         )
 
-        # text embedding
-        self.text_embedding_fn = nn.Linear(
-            in_features=512,
-            out_features=self.d_model,
-        )
+        # text embedding（CLIP ViT-B/32 hidden dim = 512）
+        self.text_embedding_fn = nn.Linear(in_features=512, out_features=self.d_model)
 
         # 输出头：final norm + Linear(d_model -> patch_dim)
         self.final_norm = nn.LayerNorm(normalized_shape=self.d_model)
         self.head = nn.Linear(in_features=self.d_model, out_features=self.patch_dim)
 
-    def step_t_2_ratio(self, T: torch.Tensor, T_Total: int) -> torch.Tensor:
-        """把时间步统一成 float ratio ∈ [0, 1]。
-
-        int/long 视为离散索引 T / T_Total；float 视为已经是 ratio（clamp 到 [0, 1]）。
-        """
-        # pre check
-        if T.ndim != 1:
-            raise ValueError(f"T dim must be 1, but got {T.shape}")
-        if T.is_floating_point():
-            return T.float().clamp(0.0, 1.0)
-        if T.dtype not in (torch.int, torch.long):
-            raise ValueError(f"T must be int, long or float, but got {T.dtype}")
-        return T.float() / T_Total
-
-    def _t_to_index(self, T: torch.Tensor) -> torch.Tensor:
-        """把时间步转成 step_embedding 需要的 long 索引 [B]。
-
-        - int/long：直接当离散索引，校验范围 [0, T_total)
-        - float ∈ [0, 1]：量化到 0..T_total-1（rectified flow 连续 t 的离散化）
-        """
-        if T.ndim != 1:
-            raise ValueError(f"T must be 1D, but got {T.shape}")
-        if T.is_floating_point():
-            return (T.float() * self.T_total).long().clamp(0, self.T_total - 1)
-        if T.dtype not in (torch.int, torch.long):
-            raise ValueError(f"T must be int, long or float, but got {T.dtype}")
-        index: torch.Tensor = T.long()
-        if int(index.min()) < 0 or int(index.max()) >= self.T_total:
-            raise ValueError(
-                f"T index must be in [0, {self.T_total}), got "
-                f"min={int(index.min())}, max={int(index.max())}"
-            )
-        return index
-
-    def get_xt_and_velocity(
-        self, x0: torch.Tensor, x1: torch.Tensor, T: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """rectified flow 插值与目标 velocity：支持任意 [B, ...]（如 5D latent）。"""
-        # dim check
-        if x0.ndim < 2 or x1.ndim < 2:
-            raise ValueError(
-                f"x0/x1 must have at least 2 dims, got {x0.shape} and {x1.shape}"
-            )
-        if x0.shape != x1.shape:
-            raise ValueError(
-                f"x0 and x1 must have the same shape, got {x0.shape} and {x1.shape}"
-            )
-        batch: int = x0.shape[0]
-        if T.ndim != 1 or T.shape[0] != batch:
-            raise ValueError(f"T must be [B] with B={batch}, got {T.shape}")
-
-        # convert T to t within [0,1] and broadcast over all trailing dims
-        t: torch.Tensor = self.step_t_2_ratio(T=T, T_Total=self.T_total)
-        t = t.view(batch, *([1] * (x0.ndim - 1))).to(x0.dtype)
-
-        xt: torch.Tensor = (1.0 - t) * x0 + t * x1
-
-        return xt, (x1 - x0)
-
     def _unpatchify(self, tokens: torch.Tensor) -> torch.Tensor:
-        """[B, N, patch_dim] -> [B, C, T, H_pad, W_pad]（含 H 的 pad 行）。
-
-        patchify 的 Conv3d 用 padding=[0,1,0]：H 上下各 pad 1 行后再按 2×2 切 patch，
-        因此 patch 网格的每个 token 覆盖 2×2 的 (h, w) 区域，其中 h 方向包含 pad 行；
-        返回的 H_pad = grid_h * ph = 16，需要由调用方裁掉 pad 行。
-        """
+        """[B, N, patch_dim] -> [B, C, T, H_pad, W_pad]（含 H 的 pad 行）。"""
         batch: int = tokens.shape[0]
         pt, ph, pw = self.patch_size
         gt, gh, gw = self.grid_shape
@@ -273,31 +178,36 @@ class DiTCustom(nn.Module):
         text_mask: torch.Tensor | None = None,
         latent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-
-        # expect x dim to be [batch, channel, t, h, w]
         if x.ndim != 5:
             raise ValueError(
                 f"x dim must be [batch, channel, t, h, w], but got {x.shape}"
             )
+        batch, frames, height, width = x.shape[0], x.shape[2], x.shape[3], x.shape[4]
 
-        x_shape: torch.Size = x.shape
-        batch: int = x_shape[0]
-        frames: int = x_shape[2]
-        height: int = x_shape[3]
-        width: int = x_shape[4]
-
-        # pre check step T：支持 float ∈ [0,1]（flow 连续 t）或 int/long 索引
+        # T：只接受 [B] 的 long/int 离散时间步索引
         if T.ndim != 1 or T.shape[0] != batch:
-            raise ValueError(f"T must be [B] with B={batch}, got {T.shape}")
-        t_index: torch.Tensor = self._t_to_index(T)
-
-        # conv3d proj, [batch, d_model, t, h/2, w/2]
-        x_patch: torch.Tensor = self.patchify_fn(x)
-        x_patch_shape: torch.Size = x_patch.shape
-        n_tokens: int = x_patch_shape[-3] * x_patch_shape[-2] * x_patch_shape[-1]
-        if n_tokens != self.n_tokens:
+            raise ValueError(f"T must be [B] with B={batch}, got {tuple(T.shape)}")
+        if T.dtype not in (torch.int, torch.long):
+            raise ValueError(f"T must be int/long tensor, got {T.dtype}")
+        if T.device != x.device:
+            T = T.to(device=x.device)
+        if int(T.min()) < 0 or int(T.max()) >= self.T_total:
             raise ValueError(
-                f"patchify produced {n_tokens} tokens, expected {self.n_tokens} "
+                f"T index must be in [0, {self.T_total}), got "
+                f"min={int(T.min())}, max={int(T.max())}"
+            )
+
+        if text.ndim != 3 or text.shape[0] != batch or text.shape[-1] != 512:
+            raise ValueError(
+                f"text must be [B, L, 512] with B={batch}, got {tuple(text.shape)}"
+            )
+
+        # conv3d proj, [batch, d_model, t', h', w']
+        x_patch: torch.Tensor = self.patchify_fn(x)
+        n_tokens: int = x_patch.shape[-3] * x_patch.shape[-2] * x_patch.shape[-1]
+        if n_tokens != self.num_tokens:
+            raise ValueError(
+                f"patchify produced {n_tokens} tokens, expected {self.num_tokens} "
                 f"(grid {self.grid_shape}); x shape={tuple(x.shape)}"
             )
 
@@ -306,18 +216,18 @@ class DiTCustom(nn.Module):
             -2, -1
         )
 
-        # step t embedding, t:[batch, 1], t_embedding:[batch, 1, d_model]
-        t = t_index.view(batch, 1)
-        t_embedding: torch.Tensor = self.step_embedding_fn(t)
-
-        # 把 t_embedding 作为额外 token 拼到 x_seq 前面（不再走 cross-attn）
+        # t_embedding 作为额外 token 拼到 x_seq 前面（不再走 cross-attn）：
+        # T 是离散索引，先转 ratio ∈ [0, 1)，再做 sinusoidal 位置编码 + 线性投影
+        t_ratio: torch.Tensor = T.float() / float(self.T_total)
+        t_sin: torch.Tensor = sinusoidal_timestep_embedding(t_ratio, self.d_model)
+        t_embedding: torch.Tensor = self.step_embedding_proj(t_sin).unsqueeze(1)
         x_seq = torch.cat([t_embedding.to(dtype=x_seq.dtype), x_seq], dim=-2)
 
-        # text embedding, text:[batch, 77, 512] -> [batch, 77, d_model]
+        # text embedding, text:[batch, L, 512] -> [batch, L, d_model]
         text_embedding: torch.Tensor = self.text_embedding_fn(text)
 
         # 可选可变长度 latent mask：[B, T_latent] bool（True=有效帧），
-        # 展成 token mask [B, 1, 1, n_tokens] 传给各 block 的 self-attention
+        # 展成 token mask [B, 1, 1, n_tokens + 1] 传给各 block 的 self-attention
         self_mask: torch.Tensor | None = None
         if latent_mask is not None:
             expected: tuple[int, int] = (batch, self.grid_shape[0])
@@ -335,7 +245,7 @@ class DiTCustom(nn.Module):
             token_mask: torch.Tensor = (
                 frame_mask.unsqueeze(-1)
                 .expand(batch, self.grid_shape[0], hw_tokens)
-                .reshape(batch, self.n_tokens)
+                .reshape(batch, self.num_tokens)
             )
             # 开头拼接的 t token 始终有效
             t_valid: torch.Tensor = torch.ones(
@@ -344,12 +254,11 @@ class DiTCustom(nn.Module):
             token_mask = torch.cat([t_valid, token_mask], dim=1)
             self_mask = token_mask[:, None, None, :]
 
-        # dit（可选逐 block activation checkpointing：省显存、反向时重算前向）
+        # dit（逐 block activation checkpointing：省显存、反向时重算前向）
         use_checkpoint: bool = (
             self.grad_checkpoint and self.training and torch.is_grad_enabled()
         )
-        for i in range(self.n_layer):
-            attn_blk: DiTBlockCustom = self.attn_blocks[i]
+        for attn_blk in self.attn_blocks:
             if use_checkpoint:
 
                 def _run_block(
@@ -366,10 +275,7 @@ class DiTCustom(nn.Module):
                     )
 
                 x_seq = checkpoint_fn(
-                    _run_block,
-                    x_seq,
-                    text_embedding,
-                    use_reentrant=False,
+                    _run_block, x_seq, text_embedding, use_reentrant=False
                 )
             else:
                 x_seq = attn_blk.forward(
@@ -380,13 +286,11 @@ class DiTCustom(nn.Module):
                     self_mask=self_mask,
                 )
 
-        # 丢掉开头拼接的 t token，恢复 n_tokens
+        # 丢掉开头拼接的 t token，恢复 num_tokens
         x_seq = x_seq[:, 1:, :]
 
         # 输出头：final norm -> Linear -> unpatchify -> 裁掉 H 的 pad 行
         x_seq = self.final_norm(x_seq)
         x_tokens: torch.Tensor = self.head(x_seq)  # [batch, n_tokens, patch_dim]
         out: torch.Tensor = self._unpatchify(x_tokens)  # [B, C, T, H_pad, W_pad]
-        # Conv3d padding=[0,1,0] 在 H 顶部 pad 1 行：有效行是 [pad_h, pad_h + H)
-        out = out[:, :, :frames, self.pad_h : self.pad_h + height, :width]
-        return out
+        return out[:, :, :frames, self.pad_h : self.pad_h + height, :width]

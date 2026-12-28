@@ -212,11 +212,10 @@ trainer.fit()
 - `AttentionBase`（`attention_base.py`）：`SelfAttentionFast` / `CrossAttentionFast` 的共享底座（`x_norm`、`q/k/v_proj`、`atten_out_proj`、`attn_out_norm`、`ffn`）。输入 `[..., L, d_model]`（至少 3 维，最后一维 = `d_model`），输出同 shape；支持任意 lead dims、GQA/MQA（`n_kv_head` 必须整除 `n_head`，`<= 0` 回退为 `n_head`）。
 - `SelfAttentionFast`（`self_attention_fast.py`）：Q/K/V 都来自 `x`；`forward(x)` 训练用（支持 `is_causal`），`inference(x)` 推理用（`@torch.no_grad()`，`max_kv_cache > 0` 时接入 `RollingKVCache`）。causal decode 分支：prefill 用 `is_causal=True`，单 token decode 用 `is_causal=False`，多 token decode 用显式 `_decode_causal_mask`（`kv_pos <= (kv_len - n_tokens) + i`）；`reset_cache()` 清空。
 - `CrossAttentionFast`（`cross_attention_fast.py`）：Q 来自 `x`，K/V 来自 `x_kv`（独立 `kv_norm`）；没有 `is_causal` 概念（`_attn_block_` 不接收 `is_causal`，SDPA 恒 `False`），不使用 rolling cache（`x_kv` 固定；`max_kv_cache` 参数仅继承保留）。`attn_mask` 支持通用 `[..., a, b, n_tokens_kv]`：`a` = head 维（`1` / `n_kv_head` / `n_head`，`n_kv_head` 自动 `repeat_interleave` 到 `n_head`），`b` = query 维（`1` / `Lq`），lead dims 可广播；简写 `[*lead, b, kv]` / `[*lead, kv]` / `[b, kv]` / `[kv]`；整型（uint8）转 bool、浮点视为 additive、device 自动对齐；输出秩 = `x.ndim + 1`。
-- adaLN 独立模块（`adaln.py`，**不改 attention 模块**）：`modulate(x, shift, scale)` 实现 `x * (1 + scale) + shift`；`AdaLNModulation(d_model, n_mod=9, zero_init=True)` 把 `cond [B, d_model]` 映射成 9 个 `[B, 1, d_model]`（最后一层零初始化）；`AdaLNSelfAttention` / `AdaLNCrossAttention` 组合并复用 `SelfAttentionFast` / `CrossAttentionFast` 的投影、GQA、mask 校验（`x_norm` 置为 Identity、用无仿射 `norm` + `modulate` 代替、释放内部 FFN）；`AdaLNFFN` 是 adaLN 调制的 FFN（`modulate(LayerNorm(x)) → Linear → GELU → Linear`，残差乘 gate）。
-- `DiTBlock`（`dit_block.py`）：adaLN-Zero 调制的 `self-attn → cross-attn → FFN`。`x [B, N, d_model]`、`cond [B, d_model]`（时间步 embedding）、`context [B, Lkv, d_model]`（文本）、可选 `attn_mask` → `[B, N, d_model]`；`adaLN_modulation` 把 cond 映射成 9 路 `shift/scale/gate`（每子层 3 路），零初始化（初始 block 为恒等映射）。
+- `DiTBlockCustom`（`dit_block_custom.py`）：2 分支 SDPA（self + text）+ 共享 out_proj + 共享 FFN，self 分支可选 3D RoPE / self_mask，text 分支带 padding mask；`RotaryPositionEmbedding3D` 支持 `prefix_tokens`（t token 恒等旋转）。原 adaLN / DiTBlock / DiT 实现已移除。
 - `RollingKVCache`（`rolling_cache.py`）：预分配环形 buffer `[*lead_dims, n_head, capacity, head_dim]`（non-persistent `register_buffer`），`index_copy_` 写入 + 写指针 / `torch.roll` 读出时间序，无 `cat`；`append(k, v)` / `get()` / `reset()`。
-- 教学文档：`vg/models/attention_guide.md`（self/cross attention 原理、例子、对比、mask 形状、本代码实现对照、FAQ）；`docs/adaln_guide.html`（adaLN 教学页）。
-- 测试：`tests/test_transformer_fast.py`（Self/Cross attention 的 shape、causal、GQA、mask、KV cache）、`tests/test_rolling_cache.py`、`tests/test_adaln.py`（adaLN 组件）、`tests/test_dit_block.py`（DiTBlock）；上述模块分支覆盖率保持 100%。
+- 教学文档：`vg/models/attention_guide.md`（self/cross attention 原理、例子、对比、mask 形状、本代码实现对照、FAQ）。
+- 测试：`tests/test_transformer_fast.py`（Self/Cross attention 的 shape、causal、GQA、mask、KV cache）、`tests/test_rolling_cache.py`、`tests/test_shapes.py`（DiTCustom shape/边界/mask）。
 
 ## 4. 仓库结构
 
@@ -287,13 +286,9 @@ video_generation/
 │   │   ├── self_attention_fast.py
 │   │   ├── cross_attention_fast.py
 │   │   ├── rolling_cache.py    # RollingKVCache
-│   │   ├── adaln.py            # adaLN 独立模块（modulate / AdaLN*）
 │   │   ├── attention_guide.md  # self/cross attention 教学文档
-│   │   ├── dit_block.py        # DiTBlock（adaLN-Zero 调制）
-│   │   ├── dit.py              # DiT（patchify + blocks + unpatchify）
 │   │   ├── dit_block_custom.py # DiTBlockCustom（2 分支 SDPA + 共享 FFN）+ 3D RoPE
 │   │   ├── dit_custom.py       # DiTCustom（DiTBlockCustom + RoPE + unpatchify）
-│   │   ├── adaln_custom.py     # AdalnCustom
 │   │   ├── flow.py             # RectifiedFlow（插值 / velocity / MSE）
 │   │   └── clip_image_encoder.py  # frozen CLIP 图像/文本（CLIPScore）
 │   ├── data/
@@ -331,8 +326,6 @@ video_generation/
 │   ├── test_config*.py         # JSON/proto 配置校验、互转、生成一致性
 │   ├── test_wan_vae.py / test_clip_text_encoder.py / test_latent_cache.py
 │   ├── test_transformer_fast.py / test_rolling_cache.py   # 注意力模块
-│   ├── test_adaln.py           # adaLN 独立模块
-│   ├── test_dit_block.py       # DiTBlock（adaLN-Zero）
 │   ├── test_shapes.py / test_flow.py   # DiT shape 契约 / flow matching
 │   ├── test_sampling.py        # EulerSampler / CFG
 │   ├── test_data.py            # TextCache / LatentDataset
@@ -355,7 +348,7 @@ python scripts/preprocess.py --config configs/data_ucf101_51va.json
 # Latent / Text cache（VAE、CLIP 冻结，离线一次）
 python scripts/cache_latents.py --config configs/latent_cache.json
 
-# 训练（默认 arch=dit；--arch dit_custom 使用 DiTCustom）
+# 训练（目前只有 dit_custom 架构 DiTCustom）
 python scripts/train_dit.py --config configs/train_dit.json
 # smoke（小模型 4 步，只取前 8 条样本，输出 outputs/smoke_dit/）
 PYTHONPATH=. python scripts/train_dit.py --config configs/train_dit_smoke.json --max-items 8
@@ -456,7 +449,7 @@ pytest tests/ -q
 
 ## 7. 当前状态与下一步
 
-- 状态：数据阶段已实现（可变长度 T=4k+1、min 37 / max 121 帧；train 4,194 / test 1,635）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；adaLN 独立模块（`vg/models/adaln.py`）与 `DiTBlock`（adaLN-Zero）已实现；DiT 整体（`vg/models/dit.py`）、flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
+- 状态：数据阶段已实现（可变长度 T=4k+1、min 37 / max 121 帧；train 4,194 / test 1,635）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；模型只有 DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`），原 adaLN / DiT / DiTBlock 已删除；flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
 - DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：2 分支 SDPA（self + text）+ 共享 FFN + 3D RoPE + unpatchify；t_embedding 直接加到 x_seq）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
 - 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。DiT 全量 60k 步在 ~41k 步发散（grad_norm 尖峰），最佳 checkpoint 为 `outputs/dit_flow/checkpoints/step_40000.pt`。
 - 实验：`exp_001_dit_custom_overfit_clip8_bs8_2k`（DiTCustom，28.7M 参数，B=8，2000 步，~0.12 s/step，peak VRAM 2.4 GB，输出 `outputs/exp_001_dit_custom_overfit_clip8_bs8_2k/`）：overfit loss 末段均值 0.165（DiT 对照 0.134），8-clip 重建 PSNR 13.20 / SSIM 0.387（DiT 对照 12.47 / 0.353），test flow loss 1.2704 / CLIPScore 0.2215。
@@ -466,8 +459,9 @@ pytest tests/ -q
 - 实验：`exp_005_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_bs16_2500`（smoke：5 类 × 10 clips = 50 clips 子集；模型同 exp_004；bs=16、2500 步、warmup 200；27.5 min，step ~0.45 s 含每步 test loss，peak VRAM ~3.7 GB 含 eval）。`test_loss_history.json` 2500 条：16-clip 子集 `test/loss` 2.08 → ~0.47（1k）后回升到 0.586（2.5k，过拟合 50 clips，train loss 0.253）；全 51 类 eval：step 2k loss 0.5650 / CLIP 0.2160，2.5k 0.5800 / 0.2161；best = step 2000，`eval_best/` 与 `eval_final/` 已生成。新规范链路（每步 test loss GPU 常驻、每 2k eval/ckpt、过半步判 best、best/final 单独 eval）全部验证通过。
 - 实验：`exp_006_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_4000`（基于 exp_005；patch 1×2×2 → **1×1×1**，tokens 1040→3900，steps 4000；总 3.29 h，训练 2.39 h + 4 次全类 eval ~0.9 h（3900 tokens 使单次 51 类 eval 明显变慢），step ~2.0 s，peak VRAM 6.4 GB 含 eval）。16-clip test 子集每步 `test/loss`：2.00 → 最低 ~0.40（1k–1.5k）→ 0.653（4k，过拟合更快）；全 51 类 eval：step 2k **0.4887 / 0.2194**，4k 0.6455 / 0.2138；best = step 4000（step 2k == steps/2 不参与 best）。对比 exp_005（2k: 0.5650 / 0.2160）：patch1x1 在 2k 时全量 test loss 明显更低（0.4887 vs 0.5650），但 4k 过拟合更重。
 - 实验：`exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 t50 patch1×1×1、bs16、4000 步、warmup 200；n_layer 12→21，161.9M 参数；使用更新后可变长度数据最长 121 帧 / latent 31 帧 → tokens 9300；`eval_every=200` 每 200 步全类 eval 一次，`checkpoint_every=2000`；实测 step ~20.4s + 每步 test_loss ~6s、peak VRAM 13.6 GB）。注：首次运行在 step 200 eval 后因 VAE/CLIP 常驻显存导致下一步 OOM；已修复（eval 前向使用与训练一致的 bf16 autocast，单次全类 eval 63 min → ~16 min；eval 后释放 VAE/CLIP 显存）。按用户要求在 step 4 停止并保存 `checkpoints/step_4.pt`；随后按用户要求从 `step_4.pt` resume，总步数改为 2000（JSON `resume_from` 指向 `step_4.pt`、`steps=2000`）；eval 仅覆盖训练用到的 5 类（5 个视频 + 169 条 test clip flow loss），`eval_every=200`、`checkpoint_every=2000`。后于 step 131 按用户要求再次停止（`metrics.csv` / `test_loss_history.json` 记到 step 131：train loss 0.874，末 50 步均值 ~0.9；test/loss 0.903；尚未到 step 200 首次 eval，也未到 step 2000 保存点，checkpoint 仍只有 `step_4.pt`）。
-- 进行中：`exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 12 层 t50 patch1×1×1、bs16、warmup 200、lr 3e-4；当前 2 分支 SDPA + t_embedding 用 torch.cat 作为额外 token 拼到 x_seq 前面；latent_frames=31 → tokens 9300，85.5M 参数；steps=1000、`checkpoint_every=500`（step 500 / 1000 保存 ckpt）、`eval_every=2000`（step 1000 触发一次 5 类 eval）、每步 test loss；实测 ~11.7 s/step + ~3 s test loss、peak VRAM ~10.2 GB，预计训练 ~4 h）。
-- 下一步：`exp_007` 若续跑可从 `checkpoints/step_4.pt` resume；`exp_008` 跑完后与 exp_006 对比（2 分支 + cat t token + latent31 在 50-clip smoke 子集上的 test loss / CLIP / FVD）；DiT 从 `step_40000` resume 排查发散。
+- 实验：`exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 12 层 t50 patch1×1×1、bs16、warmup 200、lr 3e-4；2 分支 SDPA + t_embedding 用 torch.cat 作为额外 token 拼到 x_seq 前面；latent_frames=31 → tokens 9300，85.5M 参数；steps=1000、`checkpoint_every=500`（`step_500.pt` / `step_1000.pt` / `best.pt`）、`eval_every=2000`（step 1000 触发一次 5 类 eval）、每步 test loss；总 4.0 h，~11.8 s/step，peak VRAM 10.2 GB）。结果：train loss 2.156 → 0.322（末 50 步均值 0.311，最低 0.198@845）；16-clip `test/loss` 1.964 → 最低 0.441@534 → 0.471@1000（末 20 步均值 0.478，轻微过拟合）；5 类 eval（169 条 test clip）loss 0.4919 / CLIPScore 0.2307，`eval_best` 0.4926 / `eval_final` 0.4930（best=step 1000）；单次 5 类 eval 仅 ~55 s。
+- 视频质量（R3D-18 特征，FVD/KID；报告 `outputs/fvd_r3d_exp008_report.json`）：exp_008（5 类视频，n=5）FVD_full=299.3 / KID_full=0.1948，相对 5 类 test 参考 FVD_5cls=278.8 / KID_5cls=0.2656；对照 exp_005 step2k FVD_5cls 257.3、exp_006 step4k 251.6；像素统计（exp_008 均值 101.5 / std 68.9 / 帧间差 5.60，真实 5 类样本 90.1 / 60.9 / 6.4）显示亮度/对比度接近真实，但 FVD 仍显著差于真实参考（真实 5 条 vs 5 类参考 FVD=204.7 噪声底）；CLIPScore 0.2307 为 exp_001–008 最高。
+- 下一步：`exp_008` 已跑完；`exp_007` 若续跑可从 `checkpoints/step_4.pt` resume；后续可基于 exp_008 结构开新实验对比。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考

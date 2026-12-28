@@ -18,7 +18,7 @@ from vg.data.text_cache import TextCache
 from vg.interfaces.logger import MetricsLogger
 from vg.interfaces.sampler import Sampler
 from vg.models.clip_image_encoder import ClipImageEncoder
-from vg.models.flow import RectifiedFlow
+from vg.models.flow import RectifiedFlow, timestep_to_index
 from vg.models.wan_vae import WanVaeAdapter
 from vg.utils import get_logger
 from vg.utils.video_io import write_mp4
@@ -29,6 +29,12 @@ log = get_logger(__name__)
 def _json_safe(payload: object) -> object:
     """把 NaN/Inf 替换成 None，保证写出合法 JSON。"""
     return json.loads(json.dumps(payload), parse_constant=lambda _: None)
+
+
+def _model_T(model: torch.nn.Module, t: torch.Tensor) -> torch.Tensor:
+    """模型带 T_total 时把连续 t 量化成离散 long 索引；否则原样返回。"""
+    t_total = getattr(model, "T_total", None)
+    return timestep_to_index(t, t_total) if t_total is not None else t
 
 
 def _eval_autocast(
@@ -152,7 +158,9 @@ class DiTEvaluator:
             xt: torch.Tensor = self.flow.interpolate(x0, latent, t)
             target: torch.Tensor = self.flow.velocity(x0, latent)
             with _eval_autocast(self.device, self.autocast_dtype):
-                pred: torch.Tensor = self.model(xt, t, text_embed, text_mask)
+                pred: torch.Tensor = self.model(
+                    xt, _model_T(self.model, t), text_embed, text_mask
+                )
             losses.append(float(self.flow.loss(pred, target).item()))
         return float(np.mean(losses))
 
@@ -287,16 +295,18 @@ class DiTEvaluator:
         )
 
     def _latent_shape(self) -> tuple[int, ...]:
-        """从模型配置读取单条 latent shape（C, T, H, W）。"""
+        """读取单条 latent shape（C, T, H, W）：优先用模型属性，回退 .config。"""
         config = getattr(self.model, "config", None)
-        if config is None:
-            raise ValueError("model must expose a .config (ModelConfig)")
-        return (
-            config.in_channels,
-            config.latent_frames,
-            config.latent_height,
-            config.latent_width,
-        )
+        if config is not None:
+            return (
+                config.in_channels,
+                config.latent_frames,
+                config.latent_height,
+                config.latent_width,
+            )
+        if hasattr(self.model, "in_channels") and hasattr(self.model, "latent_shape"):
+            return (int(self.model.in_channels), *self.model.latent_shape)
+        raise ValueError("model must expose latent shape (in_channels / latent_shape)")
 
     def _clip_score(self, frames: np.ndarray, prompt: str) -> float:
         """CLIPScore：取 4 帧均匀采样，图像 embedding 与文本 embedding 的 cosine 平均。"""
@@ -341,6 +351,10 @@ def compute_flow_loss_full(
         raise ValueError("indices must be non-empty")
     was_training: bool = model.training
     model.eval()
+    # 固定 prompt 选择 RNG，保证同一 seed 下跨调用/跨 step 完全确定性
+    reseed = getattr(dataset, "reseed", None)
+    if callable(reseed):
+        reseed(seed)
     generator: torch.Generator = torch.Generator(device=device).manual_seed(seed)
     total_loss: float = 0.0
     total_count: int = 0
@@ -385,15 +399,16 @@ def compute_flow_loss_full(
                     torch.arange(latent_frames, device=device).unsqueeze(0)
                     < valid_t.unsqueeze(1)
                 )
+            T: torch.Tensor = _model_T(model, t)
             if latent_mask is None:
                 with _eval_autocast(device, autocast_dtype):
-                    pred: torch.Tensor = model(xt, t, text_embed, text_mask)
+                    pred: torch.Tensor = model(xt, T, text_embed, text_mask)
                 batch_loss: float = float(flow.loss(pred, target).item())
                 count: int = int(latent.numel())
             else:
                 with _eval_autocast(device, autocast_dtype):
                     pred = model(
-                        xt, t, text_embed, text_mask, latent_mask=latent_mask
+                        xt, T, text_embed, text_mask, latent_mask=latent_mask
                     )
                 diff: torch.Tensor = (pred.float() - target.float()) ** 2
                 frame_mask: torch.Tensor = latent_mask[
@@ -755,13 +770,12 @@ class TestLossTracker:
 
     def _forward_model(self) -> torch.Tensor:
         """对 GPU 常驻子集做一次 forward（可变长度时带 latent_mask）。"""
+        T: torch.Tensor = _model_T(self.model, self._t)
         if self._latent_mask is None:
-            return self.model(
-                self._xt, self._t, self._text_embed, self._text_mask
-            )
+            return self.model(self._xt, T, self._text_embed, self._text_mask)
         return self.model(
             self._xt,
-            self._t,
+            T,
             self._text_embed,
             self._text_mask,
             latent_mask=self._latent_mask,
