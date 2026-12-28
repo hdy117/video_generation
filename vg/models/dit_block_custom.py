@@ -249,9 +249,9 @@ class DiTBlockCustom(nn.Module):
             nn.Linear(in_features=self.ffn_dim, out_features=self.d_model),
         )
         self.ffn_cond = nn.Sequential(
-            nn.Linear(in_features=self.d_model, out_features=self.ffn_dim),
+            nn.Linear(in_features=self.d_model, out_features=self.d_model),
             nn.GELU(),
-            nn.Linear(in_features=self.ffn_dim, out_features=self.d_model),
+            nn.Linear(in_features=self.d_model, out_features=self.d_model),
         )
 
         # adaLN-Zero：x / cond 各自 attn 与 ffn 两路调制
