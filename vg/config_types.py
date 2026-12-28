@@ -167,7 +167,7 @@ class ModelConfig:
     text_dim: int = 512
     text_max_length: int = 77
     n_kv_head: int | None = None
-    grad_checkpoint: bool = False
+    grad_checkpoint: bool = True
     t_total: int = 25
 
     def __post_init__(self) -> None:

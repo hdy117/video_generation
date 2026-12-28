@@ -413,7 +413,11 @@ pytest tests/ -q
    - 所有实验：`scripts/tensorboard.sh`（等价 `tensorboard --logdir outputs --port 6006`，浏览器打开 http://localhost:6006）
    - 单个实验：`scripts/tensorboard.sh exp_<NNN>_<name>`（等价 `tensorboard --logdir outputs/exp_<NNN>_<name>/tensorboard`）
    - 换端口：`scripts/tensorboard.sh exp_<NNN>_<name> 6007`；远程访问：`BIND_ALL=1 scripts/tensorboard.sh`（`--bind_all`）。
-5. **评估规范（强制）**：
+5. **梯度检查点（默认开启）**：实验规则要求 gradient checkpointing 默认打开；
+   `ModelConfig.grad_checkpoint` 默认 `True`（`configs/*.json` 均显式写 `"grad_checkpoint": true`），
+   `DiTCustom` 构造参数默认也为 `True`（逐 block `torch.utils.checkpoint`，训练时省显存；
+   推理/eval 自动跳过）。如需关闭，在模型配置里显式设 `"grad_checkpoint": false`。
+6. **评估规范（强制）**：
    - 实验 JSON 必须设置 `eval_every: 2000`（高频评估实验允许 `200`，如 exp_007）、
      `checkpoint_every: 2000`、`sample_every: 0`（`vg.experiment.run_experiment` 会校验；
      每 2k 步保存 checkpoint `checkpoints/step_XXXX.pt`，视频由新 eval 生成）。
@@ -438,12 +442,12 @@ pytest tests/ -q
      `test_loss_history.json`。`test/loss` 是 batch_size 子集上的快速曲线（噪声略大于
      `eval/loss`），`eval/loss` 仍是每次周期 eval 的 test split（训练类别对应的全部 test clip；
      全量实验 1,635 条，5 类 smoke 子集 169 条）；二者并存。
-6. **复现信息**：实验输出目录下的 `experiment.json` 记录 config 路径、`arch`、`max_items`、`indices`、
+7. **复现信息**：实验输出目录下的 `experiment.json` 记录 config 路径、`arch`、`max_items`、`indices`、
    steps/batch/seed，以及 `best_step` / `best_loss` / `best_checkpoint` / `eval_best` / `eval_final` 摘要。
-7. **常用产物**：`checkpoints/step_*.pt`（每 2k 步保存）、`checkpoints/best.pt`、`best.json`、`metrics.csv`、
+8. **常用产物**：`checkpoints/step_*.pt`（每 2k 步保存）、`checkpoints/best.pt`、`best.json`、`metrics.csv`、
    `test_loss_history.json`、`tensorboard/`、`experiment.json`、`evals/step_*/`、`evals/history.json`、
    `eval_best/`、`eval_final/`。
-8. **新实验流程**：复制 `exp_002_*` 的 json + py → 改序号与主要配置名 → json 里 `run_name` 和
+9. **新实验流程**：复制 `exp_002_*` 的 json + py → 改序号与主要配置名 → json 里 `run_name` 和
    `output_dir` 都改成新文件名 stem，并按「评估规范」设置 `eval_every: 2000`、
    `checkpoint_every: 2000`、`sample_every: 0`、`test_loss_every: 1`、`test_loss_samples: 0`
    （`exp_001`–`exp_004` 早于本规范/`test_loss`，保留原配置）→

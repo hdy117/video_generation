@@ -13,5 +13,6 @@
   "latent_width": 20,
   "pad_to_patch_multiple": true,
   "text_dim": 512,
-  "text_max_length": 77
+  "text_max_length": 77,
+  "grad_checkpoint": true
 }

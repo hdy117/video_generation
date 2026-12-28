@@ -37,7 +37,7 @@ class DiTCustom(nn.Module):
         drop_out: float = 0.1,
         ffn_factor: int = 4,
         T_total: int = 25,
-        grad_checkpoint: bool = False,
+        grad_checkpoint: bool = True,
         in_channels: int = 16,
         patch_size: tuple[int, int, int] = (1, 2, 2),
         latent_shape: tuple[int, int, int] = (13, 15, 20),

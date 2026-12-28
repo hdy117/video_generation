@@ -93,6 +93,8 @@ def _model_dit() -> pb.ModelConfig:
     message.pad_to_patch_multiple = True
     message.text_dim = 512
     message.text_max_length = 77
+    # 实验规则：gradient checkpointing 默认打开
+    message.grad_checkpoint = True
     return message
 
 
@@ -208,6 +210,7 @@ def _model_dit_smoke() -> pb.ModelConfig:
     message.pad_to_patch_multiple = True
     message.text_dim = 512
     message.text_max_length = 77
+    message.grad_checkpoint = True
     return message
 
 

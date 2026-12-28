@@ -42,6 +42,8 @@ def test_load_model_config_applies_defaults(tmp_path: Path) -> None:
     assert config.num_heads == 4
     assert config.in_channels == 16
     assert config.latent_frames == 13
+    # 实验规则：gradient checkpointing 默认打开
+    assert config.grad_checkpoint is True
 
 
 def test_load_model_config_rejects_unknown_field(tmp_path: Path) -> None:
