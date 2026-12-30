@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 
 class RotaryPositionEmbedding3D(nn.Module):
-    """3D RoPE（旋转位置编码），作用于 self 分支的 q / k。
+    """3D RoPE（旋转位置编码），作用于 x 流的 q / k（cond 流不旋转）。
 
     把视频 token 在 (T, H, W) 网格上的坐标编码成旋转角度：
       - grid_shape: (T, H, W)（patchify 后的 token 网格，如 (13, 8, 10)）
@@ -48,7 +48,8 @@ class RotaryPositionEmbedding3D(nn.Module):
         self.grid_shape: tuple[int, int, int] = tuple(int(s) for s in grid_shape)  # type: ignore[assignment]
         self.d_head: int = int(d_head)
         self.theta: float = float(theta)
-        # 开头 prefix_tokens 个 token 不参与旋转（cos=1, sin=0，恒等）
+        # 开头 prefix_tokens 个 token 不参与旋转（cos=1, sin=0，恒等；通用前缀
+        # token 用途，当前 DiTCustom 传 0，无前缀 token）
         self.prefix_tokens: int = int(prefix_tokens)
         self.n_grid_tokens: int = (
             self.grid_shape[0] * self.grid_shape[1] * self.grid_shape[2]
@@ -171,13 +172,42 @@ class AdalnZero(nn.Module):
         return (1.0 + scale) * x_norm + shift, gate
 
 
+class FinalAdalnZero(nn.Module):
+    """Final layer adaLN-Zero（连续条件调制）：c -> (scale, shift)，调制无仿射 LN(x)。
+
+    与 block 内的 AdalnZero 相同的低秩 MLP（d -> d/8 -> 2d，GELU）与 near-zero
+    初始化（最后一层 normal std=1e-6）；初始近似普通无仿射 LayerNorm，
+    scale/shift 只随条件 c（如 t embedding）变化。
+    """
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.d_model: int = d_model
+        self.low_rank: int = max(self.d_model // 8, 1)
+        self.md_proj = nn.Sequential(
+            nn.Linear(in_features=self.d_model, out_features=self.low_rank),
+            nn.GELU(),
+            nn.Linear(in_features=self.low_rank, out_features=2 * self.d_model),
+        )
+        self.norm_x = nn.LayerNorm(normalized_shape=d_model, elementwise_affine=False)
+
+        # near-zero init（adaLN-Zero）：最后一层近 0，初始 scale/shift ≈ 0
+        nn.init.normal_(self.md_proj[-1].weight, mean=0.0, std=1e-6)
+        nn.init.normal_(self.md_proj[-1].bias, mean=0.0, std=1e-6)
+
+    def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+        """返回 (1 + scale) * LN(x) + shift；c: [B, 1, d_model]。"""
+        scale, shift = self.md_proj(c).chunk(2, dim=-1)
+        return (1.0 + scale) * self.norm_x(x) + shift
+
+
 class DiTBlockCustom(nn.Module):
     """MMDiT 风格 joint attention block：x 流 + cond 流共享一次 SDPA + 各自 FFN。
 
     从 nn.Module 直接派生（不再继承 AttentionBase；所需的输入校验与基础投影
     直接写在本类中，避免继承引入未使用的死参数）。
 
-    - cond 流是 text token 与 t token 在 token 维拼接的序列（[B, L_cond, d]）；
+    - cond 流是 text token 序列（[B, L_cond, d]）；
       x 流是 latent token（[B, N_x, d]）；两个流拼成一条序列做一次全双向
       joint self-attention（不再有 cross-attention）。
     - 两路 q/k/v 各自独立投影（支持 GQA/MQA：q 宽 d_model，k/v 宽 n_kv_head*d_h）；
@@ -304,12 +334,13 @@ class DiTBlockCustom(nn.Module):
         name: str,
         device: torch.device,
     ) -> torch.Tensor | None:
-        """把 mask 规范成 bool [B, length]；None 原样返回。"""
+        """把 mask 规范成 bool [B, length]（True=保留；浮点按非零→True 处理，
+        统一为 SDPA 的 bool 语义，避免浮点被当作 additive mask）；None 原样返回。"""
         if mask is None:
             return None
         m: torch.Tensor = mask
-        if not m.dtype.is_floating_point and m.dtype != torch.bool:
-            m = m.bool()
+        if m.dtype != torch.bool:
+            m = m != 0
         if m.ndim == 4:
             m = m[:, 0, 0, :]
         if m.ndim != 2 or m.shape[0] != batch or m.shape[1] != length:
@@ -344,7 +375,7 @@ class DiTBlockCustom(nn.Module):
         self,
         x: torch.Tensor,
         cond: torch.Tensor,
-        c: torch.Tensor | None,
+        step_t_cond: torch.Tensor | None,
         cond_mask: torch.Tensor | None,
         self_mask: torch.Tensor | None,
         rope: RotaryPositionEmbedding3D | None,
@@ -352,6 +383,11 @@ class DiTBlockCustom(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.pre_check_input_(x)
         self.pre_check_input_(cond)
+        if x.ndim != 3 or cond.ndim != 3:
+            raise ValueError(
+                f"x and cond must be 3D [B, N, d_model], got {tuple(x.shape)} "
+                f"and {tuple(cond.shape)}"
+            )
         if x.shape[:-2] != cond.shape[:-2]:
             raise ValueError(
                 f"x and cond lead dims must match, got {tuple(x.shape)} vs "
@@ -361,24 +397,36 @@ class DiTBlockCustom(nn.Module):
         n_x: int = x.shape[-2]
         n_cond: int = cond.shape[-2]
 
-        # 全局条件 c（adaLN）：[B, 1, d_model]；缺省时用 cond 的 token 均值
-        if c is None:
-            c = cond.mean(dim=-2, keepdim=True)
-        elif c.ndim == 2:
-            c = c[:, None, :]
-        if c.shape != (batch, 1, self.d_model):
+        # 全局条件 step_t_cond（adaLN）：[B, 1, d_model]；缺省时用 cond 的 token
+        # 均值（按 cond_mask 只平均有效 token，避免 padding 污染）
+        if step_t_cond is None:
+            if cond_mask is None:
+                step_t_cond = cond.mean(dim=-2, keepdim=True)
+            else:
+                cm_mean = self._mask_to_2d_(
+                    cond_mask, batch, n_cond, "cond_mask", x.device
+                )
+                assert cm_mean is not None
+                weights = cm_mean.to(dtype=cond.dtype).unsqueeze(-1)
+                denom = weights.sum(dim=-2, keepdim=True).clamp(min=1.0)
+                step_t_cond = (cond * weights).sum(dim=-2, keepdim=True) / denom
+        elif step_t_cond.ndim == 2:
+            step_t_cond = step_t_cond[:, None, :]
+        if step_t_cond.shape != (batch, 1, self.d_model):
             raise ValueError(
-                f"c must be [B, 1, d_model]={(batch, 1, self.d_model)}, "
-                f"got {tuple(c.shape)}"
+                f"step_t_cond must be [B, 1, d_model]={(batch, 1, self.d_model)}, "
+                f"got {tuple(step_t_cond.shape)}"
             )
-        if c.device != x.device:
-            c = c.to(device=x.device)
-        if c.dtype != x.dtype:
-            c = c.to(dtype=x.dtype)
+        if step_t_cond.device != x.device:
+            step_t_cond = step_t_cond.to(device=x.device)
+        if step_t_cond.dtype != x.dtype:
+            step_t_cond = step_t_cond.to(dtype=x.dtype)
 
         # adaLN 调制后的输入
-        x_attn_in, gate_x_attn = self.adaln_x_attn.adaln_norm(x, c)
-        cond_attn_in, gate_cond_attn = self.adaln_cond_attn.adaln_norm(cond, c)
+        x_attn_in, gate_x_attn = self.adaln_x_attn.adaln_norm(x, step_t_cond)
+        cond_attn_in, gate_cond_attn = self.adaln_cond_attn.adaln_norm(
+            cond, step_t_cond
+        )
 
         # qkv（x 流与 cond 流独立投影；x 流 q/k 应用 3D RoPE）
         q_x, k_x, v_x = self.qkv_proj_(x_attn_in, self.x_qkv_proj)
@@ -414,8 +462,10 @@ class DiTBlockCustom(nn.Module):
         )
 
         # FFN（各自 adaLN 调制）
-        x_ffn_in, gate_x_ffn = self.adaln_x_ffn.adaln_norm(x_residual, c)
-        cond_ffn_in, gate_cond_ffn = self.adaln_cond_ffn.adaln_norm(cond_residual, c)
+        x_ffn_in, gate_x_ffn = self.adaln_x_ffn.adaln_norm(x_residual, step_t_cond)
+        cond_ffn_in, gate_cond_ffn = self.adaln_cond_ffn.adaln_norm(
+            cond_residual, step_t_cond
+        )
         x_out: torch.Tensor = x_residual + gate_x_ffn * self.ffn_x(x_ffn_in)
         cond_out: torch.Tensor = cond_residual + gate_cond_ffn * self.ffn_cond(
             cond_ffn_in
@@ -434,7 +484,7 @@ class DiTBlockCustom(nn.Module):
         """joint attention + 双流 FFN（训练；带 dropout 与 RoPE/mask）。
 
         x:         [B, N_x, d_model]       latent token 流
-        cond:      [B, L_cond, d_model]    条件 token 流（text tokens + t token）
+        cond:      [B, L_cond, d_model]    条件 token 流（text tokens）
         c:         [B, 1, d_model] 或 None   adaLN 全局条件（如 t embedding token）；
                    None 时用 cond.mean(dim=-2) 代替
         cond_mask: None 或 [B, L_cond]     cond key 的 padding mask（True=有效）
@@ -445,7 +495,7 @@ class DiTBlockCustom(nn.Module):
         return self._forward_impl(
             x,
             cond,
-            c,
+            step_t_cond=c,
             cond_mask=cond_mask,
             self_mask=self_mask,
             rope=rope,
@@ -466,7 +516,7 @@ class DiTBlockCustom(nn.Module):
         return self._forward_impl(
             x,
             cond,
-            c,
+            step_t_cond=c,
             cond_mask=cond_mask,
             self_mask=self_mask,
             rope=rope,

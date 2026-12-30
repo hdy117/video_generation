@@ -388,6 +388,17 @@ def test_experiment_config_validation(tmp_path: Path) -> None:
             sample_every=0,
         )
     )
+    # 中等步数实验：允许 eval_every=1000 + checkpoint_every=1000（如 exp_013 总 4k 步）
+    validate_experiment_config(
+        _training_config(
+            tmp_path,
+            eval_every=1000,
+            checkpoint_every=1000,
+            sample_every=0,
+            test_loss_every=1,
+            test_loss_samples=0,
+        )
+    )
     # 旧实验（eval_every=0）保持兼容
     validate_experiment_config(_training_config(tmp_path))
     with pytest.raises(ValueError, match="checkpoint_every"):
@@ -399,7 +410,7 @@ def test_experiment_config_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="eval_every"):
         validate_experiment_config(
             _training_config(
-                tmp_path, eval_every=1000, checkpoint_every=2000, sample_every=0
+                tmp_path, eval_every=1500, checkpoint_every=2000, sample_every=0
             )
         )
     with pytest.raises(ValueError, match="sample_every"):

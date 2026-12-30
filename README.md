@@ -159,6 +159,7 @@ trainer.fit()
 - 数据：50 帧 clip 编码前裁成 49 帧（丢弃最后一帧），latent 为 `[B, 16, 13, 15, 20]`。
 - 加载：`importlib` 按路径加载 `vae/wan2.1/wan/modules/vae.py`，不触发 `wan/__init__.py` 的重型导入；不改 `vae/wan2.1/` 任何文件。
 - 实测（160×120、49 帧、RTX 5080 Laptop）：encode+decode peak VRAM ~0.92 GB，PSNR ~34.9 dB，bf16 下单条 encode ~0.18 s / decode ~0.26 s。
+- 重建对比 demo（`scripts/vae_recon_demo.py`，产物 `outputs/vae_recon_demo/`）：test split 7 条 demo clip（5 类各首条 + 最短 T=37 + 最长 T=121）逐条 encode→decode，输出并排 MP4（original | VAE recon | |diff|×4，`videos/`）、帧网格 PNG（3 行 × 5 帧，`grids/`）与 `report.json`；demo 7 条 PSNR 30.7–37.6 dB（mean 34.0）/ SSIM 0.920–0.983；每类均匀抽 2 条共 101 条 test clip 统计 PSNR mean 30.35 / median 30.14 / min 21.91 / max 41.16 dB，SSIM mean 0.9188 / min 0.6988；用缓存的 fp16 latent 解码与现场 encode→decode 的 PSNR 一致（差值 <0.01 dB）。
 
 ## 3.1 工作流：预处理 → Latent/Text Cache → DiT（线框图）
 
@@ -205,6 +206,17 @@ trainer.fit()
 - 文本行顺序：按 `captions.json` 的 `class_names` 依次排列每个类的 prompts，最后一行是空串 `""`（`unconditional_row`），供 CFG 使用。
 - 训练阶段只读缓存：`text_index.json` 提供每个类对应的 embedding 行号。
 
+**固定 49 帧训练 / eval 配置（2026-12-29 起，训练、test、eval、采样统一 49 帧 = latent 13 帧）：**
+
+- 规则：从可变长度 clip（T≥49）裁 49 帧窗口，起点 `0, 28, 56, ...`（`window_frames=49`、`stride_frames=28`，相邻 crop 重叠 21 帧 = 42.9% ≤ 窗口一半；`overlap*2 > window` 会被 `vg/data/crop_cache.py::crop_starts` 拒绝）；每个 crop 独立 VAE encode（Wan VAE causal，切片 ≠ 重编码）成 latent `[16,13,15,20]` fp16。
+- 构建：`scripts/cache_latent_crops.py`（`vg/data/crop_cache.py::CropLatentCachePipeline`）；输出目录可直接作 `data_dir`（`latents_{split}.npy`、`{split}_labels.npy`、`latent_lengths_{split}.npy`=13、`{split}_crop_clip_index.npy`、`{split}_crop_start_frame.npy`、复制的 `text_*`、`cache_meta.json`）。
+- **数据需求**：
+  - **正式训练 / test：全 51 类** 49 帧 crop，`data/latents/ucf101_51va_49f_s28/` — train 4,194 clip → 3,352 条 T≥49 → **5,859 crops**；test 1,635 clip → 1,276 条 → **2,178 crops**（每个 49 帧 crop 作为一个样本）。
+  - **Smoke：5 类 × 10 clips = 50 clips**，每个 clip 都是 49 帧：从 5 类 crop cache `data/latents/ucf101_51va_49f_s28_5cls/`（train 448 crops / test 186 crops）每类取前 10 条不同源 clip 的 start=0 crop（`exp_012` 的 `INDICES` 共 50 个 crop）。
+- 模型：`configs/model_dit_d768_h12_kv6_t50_patch1x1.json`（`latent_frames=13`，tokens = 13×15×20 = 3,900，130.05M 参数）；eval 采样 decode 为 49 帧视频（4.9 s @10 fps），test flow loss / `test_loss` 子集均来自 49 帧 crop cache。
+- 性能：bs16、bf16 单步训练 ~3.2 s（含每步 test loss 前向），peak VRAM ~5.6 GB（exp_010 的 9,300 tokens 为 ~18 s/step）。
+- 详细统计见 `docs/07-data.md` §7；首个 49 帧实验为 `exp_011_*`（基于 exp_010，`eta_min` 1e-5 → 1e-4）。
+
 **日志：** 统一用 `from vg.utils import get_logger; log = get_logger(__name__)`（loguru，stderr，默认 INFO，环境变量 `VG_LOG_LEVEL=DEBUG` 可调）。
 
 ### 3.2 注意力模块约定（`vg/models/`）
@@ -212,7 +224,7 @@ trainer.fit()
 - `AttentionBase`（`attention_base.py`）：`SelfAttentionFast` / `CrossAttentionFast` 的共享底座（`x_norm`、`q/k/v_proj`、`atten_out_proj`、`attn_out_norm`、`ffn`）。输入 `[..., L, d_model]`（至少 3 维，最后一维 = `d_model`），输出同 shape；支持任意 lead dims、GQA/MQA（`n_kv_head` 必须整除 `n_head`，`<= 0` 回退为 `n_head`）。
 - `SelfAttentionFast`（`self_attention_fast.py`）：Q/K/V 都来自 `x`；`forward(x)` 训练用（支持 `is_causal`），`inference(x)` 推理用（`@torch.no_grad()`，`max_kv_cache > 0` 时接入 `RollingKVCache`）。causal decode 分支：prefill 用 `is_causal=True`，单 token decode 用 `is_causal=False`，多 token decode 用显式 `_decode_causal_mask`（`kv_pos <= (kv_len - n_tokens) + i`）；`reset_cache()` 清空。
 - `CrossAttentionFast`（`cross_attention_fast.py`）：Q 来自 `x`，K/V 来自 `x_kv`（独立 `kv_norm`）；没有 `is_causal` 概念（`_attn_block_` 不接收 `is_causal`，SDPA 恒 `False`），不使用 rolling cache（`x_kv` 固定；`max_kv_cache` 参数仅继承保留）。`attn_mask` 支持通用 `[..., a, b, n_tokens_kv]`：`a` = head 维（`1` / `n_kv_head` / `n_head`，`n_kv_head` 自动 `repeat_interleave` 到 `n_head`），`b` = query 维（`1` / `Lq`），lead dims 可广播；简写 `[*lead, b, kv]` / `[*lead, kv]` / `[b, kv]` / `[kv]`；整型（uint8）转 bool、浮点视为 additive、device 自动对齐；输出秩 = `x.ndim + 1`。
-- `DiTBlockCustom`（`dit_block_custom.py`，直接继承 `nn.Module`，校验与投影代码内联，不再依赖 `AttentionBase`）：MMDiT 风格 joint attention（x 流 + cond 流拼成一条序列做一次双向 SDPA，不再有 cross-attention）+ 双流 FFN（x / cond 各一个）+ 双流 adaLN-Zero（`AdalnZero`：x/cond 各 attn/ffn 一路，共 4 个，无状态 forward 返回 scale/shift/gate）+ GQA/MQA（q 宽 d_model、k/v 宽 n_kv_head*d_h）+ 3D RoPE（只作用 x 流 q/k）；`forward`/`inference` 接受 `cond_mask` / `self_mask`（合并为 joint key mask）；`inference` 为无梯度无 dropout 的 forward 等价实现（Euler 采样优先调用）。`DiTCustom` 中 cond 流 = text token + t token（token 维 cat），`t_embedding` 同时作为 adaLN 的全局条件 `c`。
+- `DiTBlockCustom`（`dit_block_custom.py`，直接继承 `nn.Module`，校验与投影代码内联，不再依赖 `AttentionBase`）：MMDiT 风格 joint attention（x 流 + cond 流拼成一条序列做一次双向 SDPA，不再有 cross-attention）+ 双流 FFN（x / cond 各一个）+ 双流 adaLN-Zero（`AdalnZero`：x/cond 各 attn/ffn 一路，共 4 个，无状态 forward 返回 scale/shift/gate）+ GQA/MQA（q 宽 d_model、k/v 宽 n_kv_head*d_h）+ 3D RoPE（只作用 x 流 q/k）；`forward`/`inference` 接受 `cond_mask` / `self_mask`（合并为 joint key mask）；`inference` 为无梯度无 dropout 的 forward 等价实现（Euler 采样优先调用）。`DiTCustom` 中 cond 流 = text tokens（不含 t token）；`t_embedding`（sinusoidal(t 缩放到 [0,1000)) + 2 层 MLP 投影）只作为 adaLN 的全局条件 `c`；输出头前有 `FinalAdalnZero`（无仿射 LN + t_embedding 条件 shift/scale，低秩 d→d/8→2d，near-zero init）。
 - `RollingKVCache`（`rolling_cache.py`）：预分配环形 buffer `[*lead_dims, n_head, capacity, head_dim]`（non-persistent `register_buffer`），`index_copy_` 写入 + 写指针 / `torch.roll` 读出时间序，无 `cat`；`append(k, v)` / `get()` / `reset()`。
 - 教学文档：`vg/models/attention_guide.md`（self/cross attention 原理、例子、对比、mask 形状、本代码实现对照、FAQ）。
 - 测试：`tests/test_transformer_fast.py`（Self/Cross attention 的 shape、causal、GQA、mask、KV cache）、`tests/test_rolling_cache.py`、`tests/test_shapes.py`（DiTCustom shape/边界/mask）。
@@ -258,19 +270,30 @@ video_generation/
 │   ├── exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000.json
 │   ├── exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000.py
 │   ├── exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000.json
-│   └── exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000.py
+│   ├── exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000.py
+│   ├── exp_009_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_400.json
+│   ├── exp_009_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_400.py
+│   ├── exp_010_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_400.json
+│   ├── exp_010_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_400.py
+│   ├── exp_011_dit_custom_smoke_5cls49frame_d768_h12_kv6_t50_patch1x1_bs16_400.json
+│   ├── exp_011_dit_custom_smoke_5cls49frame_d768_h12_kv6_t50_patch1x1_bs16_400.py
+│   ├── exp_012_dit_custom_smoke_5cls50clip_49frame_d768_h12_kv6_t50_patch1x1_bs16_400.json
+│   └── exp_012_dit_custom_smoke_5cls50clip_49frame_d768_h12_kv6_t50_patch1x1_bs16_400.py
 ├── scripts/                    # thin CLI: parse -> build -> run
 │   ├── download_dataset.py
 │   ├── preprocess.py
 │   ├── export_clips.py
 │   ├── bench.py
 │   ├── cache_latents.py
+│   ├── cache_latent_crops.py   # 49 帧窗口裁剪 latent cache（window 49 / stride 28）
 │   ├── preprocess_train_all.py # train 全量可变长度 T=4k+1 预处理
 │   ├── gen_proto.py            # regenerate protobuf .py/.pyi
 │   ├── gen_configs.py          # generate configs/*.json from proto
 │   ├── train_dit.py
 │   ├── sample.py
 │   ├── evaluate.py
+│   ├── vae_recon_demo.py       # VAE encode→decode 重建对比 demo
+│   ├── vae_recon_demo.sh       # 运行 vae_recon_demo.py（test, 5 类, stats-per-class 2）
 │   └── tensorboard.sh          # 启动 TensorBoard 查看训练曲线
 ├── vg/
 │   ├── interfaces/             # Protocol / ABC only, zero implementation
@@ -295,6 +318,7 @@ video_generation/
 │   │   ├── dataset.py          # LatentDataset（memmap + text cache）
 │   │   ├── text_cache.py       # TextCache（text_embeds/mask/index）
 │   │   ├── latent_cache.py
+│   │   ├── crop_cache.py       # 固定 49 帧裁剪 latent cache（window 49 / stride 28）
 │   │   ├── preprocess.py
 │   │   ├── variable_train.py   # 可变长度 train 预处理（T=4k+1）
 │   │   └── captions.py
@@ -305,6 +329,7 @@ video_generation/
 │   │   ├── trainer.py          # BaseTrainer (template method)
 │   │   ├── dit_trainer.py      # DiTTrainer（flow loss + EMA + checkpoint/resume）
 │   │   ├── evaluator.py        # DiTEvaluator / run_full_eval / TrainingEvaluator / TestLossTracker
+│   │   ├── vae_recon.py        # VaeReconRunner（encode→decode PSNR/SSIM + 并排视频/网格）
 │   │   └── ema.py
 │   ├── sampling/
 │   │   ├── euler.py
@@ -322,7 +347,7 @@ video_generation/
 │       ├── metrics.py          # CsvMetricsLogger / TensorBoardMetricsLogger / CompositeMetricsLogger / psnr / ssim
 │       ├── checkpoint.py       # TorchCheckpointStore
 │       └── seed.py             # seed_everything
-├── tests/                      # 355 个测试（python -m pytest tests/ -q）
+├── tests/                      # 340 个测试（python -m pytest tests/ -q）
 │   ├── test_config*.py         # JSON/proto 配置校验、互转、生成一致性
 │   ├── test_wan_vae.py / test_clip_text_encoder.py / test_latent_cache.py
 │   ├── test_transformer_fast.py / test_rolling_cache.py   # 注意力模块
@@ -347,6 +372,15 @@ python scripts/preprocess.py --config configs/data_ucf101_51va.json
 
 # Latent / Text cache（VAE、CLIP 冻结，离线一次）
 python scripts/cache_latents.py --config configs/latent_cache.json
+
+# 固定 49 帧裁剪 latent cache（window 49 / stride 28 / overlap 21 ≤ 49/2；训练/test/eval 统一 49 帧）
+PYTHONPATH=. python scripts/cache_latent_crops.py \
+  --output-dir data/latents/ucf101_51va_49f_s28_5cls --classes 0,1,2,3,4 \
+  --window-frames 49 --stride-frames 28 --splits train,test --batch-size 8
+
+# VAE encode→decode 重建对比 demo（并排 MP4 + 帧网格 + PSNR/SSIM，写 outputs/vae_recon_demo/）
+scripts/vae_recon_demo.sh
+# 等价于：PYTHONPATH=. python scripts/vae_recon_demo.py --split test --classes 0,1,2,3,4 --stats-per-class 2
 
 # 训练（目前只有 dit_custom 架构 DiTCustom）
 python scripts/train_dit.py --config configs/train_dit.json
@@ -450,7 +484,7 @@ pytest tests/ -q
 ## 7. 当前状态与下一步
 
 - 状态：数据阶段已实现（可变长度 T=4k+1、min 37 / max 121 帧；train 4,194 / test 1,635）；frozen Wan2.1 VAE 适配器已接入（`vg/models/wan_vae.py`）；frozen CLIP ViT-B/32 文本编码器已接入（`vg/models/clip_text_encoder.py`）；离线 latent/text cache 已实现（`vg/data/latent_cache.py` + `scripts/cache_latents.py`）；注意力模块已实现（`AttentionBase` / `SelfAttentionFast` + `RollingKVCache` / `CrossAttentionFast`，见 3.2 节）；模型只有 DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`），原 adaLN / DiT / DiTBlock 已删除；flow matching（`vg/models/flow.py`）、dataset（`vg/data/dataset.py` + `text_cache.py`）、`DiTTrainer`、`DiTEvaluator`、Euler/CFG 采样与 `scripts/train_dit.py` / `scripts/evaluate.py` 已实现；smoke 配置（`configs/*_smoke.json`）已跑通。
-- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：MMDiT joint attention（cond 流 = text + t token）+ 双流 FFN + adaLN-Zero + 3D RoPE + unpatchify；`inference` 为无梯度推理路径）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
+- DiTCustom（`vg/models/dit_custom.py` + `dit_block_custom.py`：MMDiT joint attention（cond 流 = text tokens）+ 双流 FFN + 低秩 adaLN-Zero + final adaLN + 3D RoPE + unpatchify；`inference` 为无梯度推理路径）已通过 `--arch dit_custom` 接入训练/评估；实验运行器 `vg/experiment.py` + TensorBoard logger 已接入（见 §6「实验规范」）。
 - 实测（RTX 5080 Laptop，真实 `model_dit.json` 45.2M 参数，B=16，bf16）：单步 ~0.12 s，peak VRAM ~5.9 GB（不 OOM）。DiT 全量 60k 步在 ~41k 步发散（grad_norm 尖峰），最佳 checkpoint 为 `outputs/dit_flow/checkpoints/step_40000.pt`。
 - 实验：`exp_001_dit_custom_overfit_clip8_bs8_2k`（DiTCustom，28.7M 参数，B=8，2000 步，~0.12 s/step，peak VRAM 2.4 GB，输出 `outputs/exp_001_dit_custom_overfit_clip8_bs8_2k/`）：overfit loss 末段均值 0.165（DiT 对照 0.134），8-clip 重建 PSNR 13.20 / SSIM 0.387（DiT 对照 12.47 / 0.353），test flow loss 1.2704 / CLIPScore 0.2215。
 - 实验：`exp_002_dit_custom_full_bs48_20k_lr3e4`（DiTCustom 全量，bs48、20k 步、lr 3e-4、warmup 200、cosine→eta_min 1e-5；常驻内存 + 4 worker 预取 + copy stream 异步 H2D，GPU 利用率 ~100%）在 step 10000 按用户要求停止（`checkpoints/step_10000.pt`）；按新评估规范全 51 类 eval：`eval_final/`（51 个 `class_XX.mp4` + `report.json`），**test flow loss 0.3023 / CLIPScore 0.2453**；因只到 10k 且仅此一次 eligible eval，best == final（`best.json` 已记录）。该实验训练阶段早于新规范（旧 5k/4 类采样、checkpoint_every 5000）；新规范（每 2k 步 eval + 存 ckpt、过半步后判 best、best/final 单独 eval）从下一次实验（如 `exp_003_*`）生效。
@@ -461,7 +495,12 @@ pytest tests/ -q
 - 实验：`exp_007_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_l21_bs16_4000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 t50 patch1×1×1、bs16、4000 步、warmup 200；n_layer 12→21，161.9M 参数；使用更新后可变长度数据最长 121 帧 / latent 31 帧 → tokens 9300；`eval_every=200` 每 200 步全类 eval 一次，`checkpoint_every=2000`；实测 step ~20.4s + 每步 test_loss ~6s、peak VRAM 13.6 GB）。注：首次运行在 step 200 eval 后因 VAE/CLIP 常驻显存导致下一步 OOM；已修复（eval 前向使用与训练一致的 bf16 autocast，单次全类 eval 63 min → ~16 min；eval 后释放 VAE/CLIP 显存）。按用户要求在 step 4 停止并保存 `checkpoints/step_4.pt`；随后按用户要求从 `step_4.pt` resume，总步数改为 2000（JSON `resume_from` 指向 `step_4.pt`、`steps=2000`）；eval 仅覆盖训练用到的 5 类（5 个视频 + 169 条 test clip flow loss），`eval_every=200`、`checkpoint_every=2000`。后于 step 131 按用户要求再次停止（`metrics.csv` / `test_loss_history.json` 记到 step 131：train loss 0.874，末 50 步均值 ~0.9；test/loss 0.903；尚未到 step 200 首次 eval，也未到 step 2000 保存点，checkpoint 仍只有 `step_4.pt`）。
 - 实验：`exp_008_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_1000`（基于 exp_006：5 类 × 10 clips smoke 子集、d768 h12 kv6 12 层 t50 patch1×1×1、bs16、warmup 200、lr 3e-4；2 分支 SDPA + t_embedding 用 torch.cat 作为额外 token 拼到 x_seq 前面；latent_frames=31 → tokens 9300，85.5M 参数；steps=1000、`checkpoint_every=500`（`step_500.pt` / `step_1000.pt` / `best.pt`）、`eval_every=2000`（step 1000 触发一次 5 类 eval）、每步 test loss；总 4.0 h，~11.8 s/step，peak VRAM 10.2 GB）。结果：train loss 2.156 → 0.322（末 50 步均值 0.311，最低 0.198@845）；16-clip `test/loss` 1.964 → 最低 0.441@534 → 0.471@1000（末 20 步均值 0.478，轻微过拟合）；5 类 eval（169 条 test clip）loss 0.4919 / CLIPScore 0.2307，`eval_best` 0.4926 / `eval_final` 0.4930（best=step 1000）；单次 5 类 eval 仅 ~55 s。
 - 视频质量（R3D-18 特征，FVD/KID；报告 `outputs/fvd_r3d_exp008_report.json`）：exp_008（5 类视频，n=5）FVD_full=299.3 / KID_full=0.1948，相对 5 类 test 参考 FVD_5cls=278.8 / KID_5cls=0.2656；对照 exp_005 step2k FVD_5cls 257.3、exp_006 step4k 251.6；像素统计（exp_008 均值 101.5 / std 68.9 / 帧间差 5.60，真实 5 类样本 90.1 / 60.9 / 6.4）显示亮度/对比度接近真实，但 FVD 仍显著差于真实参考（真实 5 条 vs 5 类参考 FVD=204.7 噪声底）；CLIPScore 0.2307 为 exp_001–008 最高。
-- 下一步：`exp_008` 已跑完；`exp_007` 若续跑可从 `checkpoints/step_4.pt` resume；后续可基于 exp_008 结构开新实验对比。
+- 实验：`exp_009_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_400`（基于 exp_008：5 类 × 10 clips = 50 clips，d768 h12 kv6 12 层 t50 patch1×1×1、latent31、bs16；steps 1000→400、warmup 200→40，其余不变；模型为 MMDiT joint attention + 低秩 adaLN（128.6M 参数）；总 1.74 h，~12.6 s/step，peak VRAM 12.7 GB；启动需 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，因 GPU 有 llama-server 占 ~1.6 GB）。结果：train loss 2.16 → 0.431（末 50 步均值 0.325，最低 0.221@354）；16-clip `test/loss` 1.971 → 0.428（最低 0.417@333，末 20 步均值 0.427，未见明显过拟合）；5 类 eval（169 条 test clip）loss **0.4446 / CLIPScore 0.2174**（`eval_best` 与 `eval_final` 相同，best=step 400）；`checkpoints/step_400.pt`、`best.pt`、`evals/step_000400`、`eval_best/`、`eval_final/` 均已生成。像素统计：生成视频偏静态（帧间差 0.85–5.84 vs 真实 ~6.4）、空间细节低（2.2 vs 6.3）。
+- 实验：`exp_010_dit_custom_smoke_5cls50clip_d768_h12_kv6_t50_patch1x1_bs16_400`（基于 exp_009，同 5 类 × 10 clips、bs16、400 步、warmup 40、lr 3e-4→1e-5；代码改为：sinusoidal t 频率缩放 T·1000/T_total、t 仅经 adaLN 注入（cond 只含 text tokens）、final adaLN（`FinalAdalnZero`）、低秩 adaLN（d→d/8→3d，近零初始化）、窄 `ffn_cond`（d→d→d）、mask 统一转 bool；129.46M 参数）。总 2.15 h（7742 s，~18–19 s/step 含每步 test loss），peak VRAM 12.7 GB。结果：train loss 2.33 → 0.414（末 50 步均值 0.316，最低 0.211@354）；16-clip `test/loss` 2.11 → 0.425（最低 0.412@353，末 20 步均值 0.423）；5 类 eval（169 条 test clip）loss **0.4228 / CLIPScore 0.2219**（class CLIP 0.235/0.255/0.212/0.201/0.206；`eval_best` 与 `eval_final` 相同，best=step 400）；对比 exp_009：eval loss 0.4446→0.4228、CLIP 0.2174→0.2219。`checkpoints/step_400.pt`、`best.pt`、`evals/step_000400`、`eval_best/`、`eval_final/` 均已生成。
+- 实验：`exp_011_dit_custom_smoke_5cls49frame_d768_h12_kv6_t50_patch1x1_bs16_400`（基于 exp_010，改为固定 49 帧配置：数据 `data/latents/ucf101_51va_49f_s28_5cls`（5 类 49 帧裁剪 cache：window 49 / stride 28 / overlap 21，train 448 crops / test 186 crops）、模型 `configs/model_dit_d768_h12_kv6_t50_patch1x1.json`（latent_frames=13 → tokens 3,900，130.05M 参数）、bs16、400 步、warmup 40、lr 3e-4 cosine、**eta_min 1e-5 → 1e-4**，其余同 exp_010）。总 0.46 h（1641 s，~3.2 s/step 含每步 test loss），peak VRAM 6.6 GB。结果：train loss 2.005 → 0.309（末 50 步均值 0.346，最低 0.220@386）；16-crop `test/loss` 2.062 → 0.332（最低 0.332@400，末 20 步均值 0.335）；平滑后 train/test 基本重合（step 50/100/150/200/250/300/350/400 train25 = 1.017/0.576/0.460/0.410/0.374/0.359/0.339/0.337，test25 = 1.000/0.599/0.451/0.391/0.364/0.351/0.342/0.336，gap ≤ ±0.02）；5 类 eval（186 条 49 帧 test crop）loss **0.3738 / CLIPScore 0.2151**（class CLIP 0.199/0.215/0.237/0.219/0.206；`eval_best` 与 `eval_final` 相同，best=step 400）；生成视频为 49 帧（4.9 s @10 fps），像素统计 mean 55.7–165.3 / std 31–72 / 帧间差 0.72–10.24（各类差异大，画面仍偏模糊抽象）。`checkpoints/step_400.pt`、`best.pt`、`evals/step_000400`、`eval_best/`、`eval_final/` 均已生成。
+- 实验：`exp_012_dit_custom_smoke_5cls50clip_49frame_d768_h12_kv6_t50_patch1x1_bs16_400`（5 类 50 clip smoke，每个 clip 都是 49 帧：每类 10 条不同源 clip 的 start=0 crop，数据 `data/latents/ucf101_51va_49f_s28_5cls`，INDICES 50 个 crop；模型 `latent_frames=13`、tokens 3,900、130.05M；bs16、400 步、warmup 40、eta_min=1e-4）。总 0.90 h（3233 s，含与全量 cache 构建并行争 GPU，~8 s/step），peak VRAM 6.6 GB。结果：train loss 2.220 → 0.372（末 50 步均值 0.360，最低 0.246@342）；16-crop `test/loss` 2.062 → 0.346（最低 0.344@390）；平滑曲线 train25/test25 基本重合（step 50/100/150/200/250/300/350/400 train25 1.049/0.605/0.495/0.423/0.382/0.366/0.345/0.360，test25 1.034/0.633/0.477/0.404/0.370/0.361/0.355/0.346）；5 类 eval（186 条 49 帧 test crop）loss **0.4000 / CLIPScore 0.2174**（class CLIP 0.230/0.241/0.222/0.209/0.186；best=step 400）。latent 对比（`latent_compare/report.json`）：生成 latent 与 VAE encode 原始 49 帧视频 latent 的逐 channel 均值 corr 0.94、std corr 0.52（std 0.90–1.24 vs 真实 0.83）；与 test 同类最近邻 MSE 0.46–1.06（真实样本间 NN 0.13–0.30，差 2–5 倍），对训练 50 crops 最近邻 0.35–0.84；解码后 vs 原始 49 帧视频 PSNR 9.4–14.5 dB（真实 VAE 重建 30–38 dB）。
+- 实验：`exp_013_dit_custom_full51cls_49frame_d768_h12_kv6_t50_patch1x1_bs32_4k`（全 51 类 49 帧 crop：`data/latents/ucf101_51va_49f_s28`，train 5,859 / test 2,178 crops；模型 `latent_frames=13`、tokens 3,900；bs32、4,000 步、warmup 400、lr 3e-4 cosine→eta_min 1e-4；`eval_every=1000`、`checkpoint_every=1000`，step 1000/2000/3000/4000 各 eval + ckpt）。总 9.11 h（32,796 s，~6.4 s/step 含每步 test loss），peak VRAM 11.1 GB。周期 eval（训练集实际覆盖 50 类，缺 class 14——该 class 无 T≥49 clip）：step 1k loss 0.3272 / CLIP 0.2191；2k 0.2901 / 0.2335；3k 0.2776 / 0.2298；**4k 0.2720 / 0.2391**（best=step 4000）。train loss 2.08 → 0.255（末 50 步均值 0.258，最低 0.197@3946）；32-crop `test/loss` 2.13 → 0.259（最低 0.257@3897）；平滑 gap 全程 ≤0.03 且末段接近 0。同 5 类 186 test crop 上 loss 0.2823（exp_012 为 0.4000）。eval_best 50 个 49 帧视频像素统计 mean 84.5 / std 58.9 / 帧间差 5.22（真实 49 帧 crop ~57–73 std / 3.2–9.9 帧间差）；画面仍偏模糊但比 exp_011/012 有改善。`checkpoints/step_1000/2000/3000/4000.pt`、`best.pt`、`evals/step_*`、`eval_best/`、`eval_final/` 均已生成。
+- 下一步：`exp_013` 已跑完（全 51 类 49 帧 4k 步）；可继续更长步数（如 8k–10k）、或对 eval CLIPScore 较低的类别（如 class 37 PlayingSitar 0.182、35 PlayingDhol 0.190）做定性检查；`exp_007` 若续跑可从 `checkpoints/step_4.pt` resume。
 - 见 `docs/plan.md` 的 checklist。
 
 ## 8. 参考

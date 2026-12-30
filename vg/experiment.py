@@ -55,13 +55,20 @@ SUPPORTED_ARCHS: tuple[str, ...] = ("dit_custom",)
 # 高频评估实验允许每 200 步 eval，如 exp_007）
 REQUIRED_EVAL_EVERY: int = 2000
 FREQUENT_EVAL_EVERY: int = 200
+# 中等步数实验（如 exp_013 总 4k 步）允许每 1000 步 eval
+MEDIUM_EVAL_EVERY: int = 1000
 ALLOWED_EVAL_EVERY: tuple[int, ...] = (
     REQUIRED_EVAL_EVERY,
+    MEDIUM_EVAL_EVERY,
     FREQUENT_EVAL_EVERY,
 )
 REQUIRED_CHECKPOINT_EVERY: int = 2000
-# 短实验（如 exp_008 总 1000 步）允许每 500 步保存 ckpt
-ALLOWED_CHECKPOINT_EVERY: tuple[int, ...] = (REQUIRED_CHECKPOINT_EVERY, 500)
+# 短实验（如 exp_008 总 1000 步）允许每 500 步保存 ckpt；中等步数实验允许每 1000 步
+ALLOWED_CHECKPOINT_EVERY: tuple[int, ...] = (
+    REQUIRED_CHECKPOINT_EVERY,
+    MEDIUM_EVAL_EVERY,
+    500,
+)
 
 
 def validate_experiment_config(config: TrainingConfig) -> None:

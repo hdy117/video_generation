@@ -4,7 +4,11 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as checkpoint_fn
 
-from vg.models.dit_block_custom import DiTBlockCustom, RotaryPositionEmbedding3D
+from vg.models.dit_block_custom import (
+    DiTBlockCustom,
+    FinalAdalnZero,
+    RotaryPositionEmbedding3D,
+)
 
 
 def sinusoidal_timestep_embedding(
@@ -39,10 +43,13 @@ class DiTCustom(nn.Module):
     patchify：Conv3d(kernel=stride=patch_size, padding=[0,pad_h,0])：
     - 默认 patch_size=1×2×2：H=15 上下各 pad 1，token 网格 13 × 8 × 10 = 1,040，patch dim 64
     - patch_size=1×1×1：无空间下采样（patch_dim 16），token 网格 13 × 15 × 20 = 3,900
-    t_embedding（step t 的 sinusoidal 位置编码 + Linear 投影，[B, 1, d]）：
-    - 与 text token 在 token 维拼接成 cond 流 [B, L + 1, d]（joint attention 的第二个流）；
-    - 同时作为 adaLN 的全局条件 c（[B, 1, d]）调制每个 block 的 x / cond 流。
+    t_embedding（step t 的 sinusoidal 位置编码 + 2 层 MLP 投影，[B, 1, d]）：
+    - 离散索引 T ∈ [0, T_total) 先缩放到 [0, 1000)（标准 DiT/SD3 timestep 尺度，
+      覆盖全部 sin/cos 频率段），再 sinusoidal 编码 + MLP（Linear→GELU→Linear）；
+    - 作为 adaLN 的全局条件 c（[B, 1, d]）调制每个 block 的 x / cond 流。
+    cond 流 = text tokens [B, L, d]（joint attention 的第二个流，不含 t token）。
     x 流（latent tokens）的 q/k 应用 3D RoPE；cond 流不旋转。
+    输出头前有 final adaLN（无仿射 LN + t_embedding 条件 shift/scale）。
     """
 
     def __init__(
@@ -61,7 +68,17 @@ class DiTCustom(nn.Module):
     ):
         super().__init__()
         if n_head <= 0 or n_layer <= 0 or d_model <= 0 or in_channels <= 0:
-            raise ValueError("n_head / n_layer / d_model / in_channels must be positive")
+            raise ValueError(
+                "n_head / n_layer / d_model / in_channels must be positive"
+            )
+        if d_model % 2 != 0:
+            raise ValueError(
+                f"d_model must be even (sinusoidal embedding), got {d_model}"
+            )
+        if d_model % n_head != 0:
+            raise ValueError(
+                f"d_model ({d_model}) must be divisible by n_head ({n_head})"
+            )
         if T_total <= 0:
             raise ValueError(f"T_total must be positive, got {T_total}")
         n_kv_head = n_head if n_kv_head is None else n_kv_head
@@ -70,7 +87,9 @@ class DiTCustom(nn.Module):
         if len(patch_size) != 3 or any(int(p) <= 0 for p in patch_size):
             raise ValueError(f"patch_size must be 3 positive ints, got {patch_size}")
         if len(latent_shape) != 3 or any(int(s) <= 0 for s in latent_shape):
-            raise ValueError(f"latent_shape must be 3 positive ints, got {latent_shape}")
+            raise ValueError(
+                f"latent_shape must be 3 positive ints, got {latent_shape}"
+            )
 
         self.d_model: int = d_model
         self.n_head: int = n_head
@@ -129,7 +148,7 @@ class DiTCustom(nn.Module):
             for _ in range(self.n_layer)
         )
 
-        # 3D RoPE（只作用在 x 流 q / k；cond 流（text + t token）不旋转）
+        # 3D RoPE（只作用在 x 流 q / k；cond 流（text tokens）不旋转）
         self.rope = RotaryPositionEmbedding3D(
             grid_shape=self.grid_shape,
             d_head=self.d_model // self.n_head,
@@ -148,17 +167,25 @@ class DiTCustom(nn.Module):
             nn.GELU(),
         )
 
-        # step t 的正弦位置编码：离散索引 T -> ratio t/T_total -> sin/cos [B, d_model]
-        # 再用线性层投影（sinusoidal 固定频率，不参与训练；Linear 可训练）
-        self.step_embedding_proj = nn.Linear(
-            in_features=self.d_model, out_features=self.d_model
+        # step t 的正弦位置编码：离散索引 T 缩放到 [0, 1000)（标准 DiT/SD3 timestep
+        # 尺度，保证 sin/cos 各频率通道都有足够分辨率）-> sin/cos [B, d_model]，
+        # 再过 2 层 MLP 投影（Linear→GELU→Linear；sinusoidal 固定频率不训练）
+        self.timestep_scale: float = 1000.0 / float(self.T_total)
+        self.step_embedding_proj = nn.Sequential(
+            nn.Linear(in_features=self.d_model, out_features=self.d_model),
+            nn.GELU(),
+            nn.Linear(in_features=self.d_model, out_features=self.d_model),
         )
 
         # text embedding（CLIP ViT-B/32 hidden dim = 512）
-        self.text_embedding_fn = nn.Linear(in_features=512, out_features=self.d_model)
+        self.text_embedding_fn = nn.Sequential(
+            nn.Linear(in_features=512, out_features=self.d_model),
+            nn.GELU(),
+            nn.Linear(in_features=self.d_model, out_features=self.d_model),
+        )
 
-        # 输出头：final norm + Linear(d_model -> patch_dim)
-        self.final_norm = nn.LayerNorm(normalized_shape=self.d_model)
+        # 输出头：final adaLN（无仿射 LN + step_t_cond 条件 shift/scale）-> Linear
+        self.final_adaln = FinalAdalnZero(d_model=self.d_model)
         self.head = nn.Linear(in_features=self.d_model, out_features=self.patch_dim)
 
     def _unpatchify(self, tokens: torch.Tensor) -> torch.Tensor:
@@ -219,22 +246,21 @@ class DiTCustom(nn.Module):
             -2, -1
         )
 
-        # t embedding：离散索引 T -> ratio ∈ [0, 1) -> sinusoidal -> Linear -> [B, 1, d]
-        t_ratio: torch.Tensor = T.float() / float(self.T_total)
-        t_sin: torch.Tensor = sinusoidal_timestep_embedding(t_ratio, self.d_model)
+        # t embedding：离散索引 T 缩放到 [0, 1000) -> sinusoidal -> Linear -> [B, 1, d]
+        t_scaled: torch.Tensor = T.float() * self.timestep_scale
+        t_sin: torch.Tensor = sinusoidal_timestep_embedding(t_scaled, self.d_model)
         t_embedding: torch.Tensor = self.step_embedding_proj(t_sin).unsqueeze(1)
 
-        # cond 流 = text tokens + t token（token 维拼接），[B, L + 1, d]
+        # cond 流 = text tokens，[B, L, d]（t 只通过 adaLN 的 c 注入）
         text_embedding: torch.Tensor = self.text_embedding_fn(text)
-        cond: torch.Tensor = torch.cat(
-            [text_embedding.to(dtype=x_seq.dtype), t_embedding.to(dtype=x_seq.dtype)],
-            dim=-2,
-        )
+        cond: torch.Tensor = text_embedding.to(dtype=x_seq.dtype)
         cond_mask: torch.Tensor | None = None
         if text_mask is not None:
             m: torch.Tensor = text_mask
-            if not m.dtype.is_floating_point and m.dtype != torch.bool:
-                m = m.bool()
+            # 统一成 bool（True=保留；浮点按非零→True），避免 float 被 SDPA 当
+            # additive mask 解释
+            if m.dtype != torch.bool:
+                m = m != 0
             if m.ndim == 4:
                 m = m[:, 0, 0, :]
             if m.ndim != 2 or m.shape[0] != batch or m.shape[1] != text.shape[1]:
@@ -244,11 +270,7 @@ class DiTCustom(nn.Module):
                 )
             if m.device != x_seq.device:
                 m = m.to(device=x_seq.device)
-            # t token 始终有效
-            t_valid: torch.Tensor = torch.ones(
-                batch, 1, dtype=torch.bool, device=m.device
-            )
-            cond_mask = torch.cat([m, t_valid], dim=1)
+            cond_mask = m
 
         # 可选可变长度 latent mask：[B, T_latent] bool（True=有效帧），
         # 展成 x 流 token mask [B, num_tokens] 传给 joint attention 的 key mask
@@ -318,8 +340,8 @@ class DiTCustom(nn.Module):
                     rope=self.rope,
                 )
 
-        # 输出头：final norm -> Linear -> unpatchify -> 裁掉 H 的 pad 行
-        x_seq = self.final_norm(x_seq)
+        # 输出头：final adaLN -> Linear -> unpatchify -> 裁掉 H 的 pad 行
+        x_seq = self.final_adaln(x_seq, t_embedding)
         x_tokens: torch.Tensor = self.head(x_seq)  # [batch, n_tokens, patch_dim]
         out: torch.Tensor = self._unpatchify(x_tokens)  # [B, C, T, H_pad, W_pad]
         return out[:, :, :frames, self.pad_h : self.pad_h + height, :width]
@@ -333,9 +355,7 @@ class DiTCustom(nn.Module):
         latent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """训练前向：joint attention（x 流 + cond 流）+ adaLN 调制。"""
-        return self._forward_impl(
-            x, T, text, text_mask, latent_mask, inference=False
-        )
+        return self._forward_impl(x, T, text, text_mask, latent_mask, inference=False)
 
     @torch.no_grad()
     def inference(
@@ -347,6 +367,4 @@ class DiTCustom(nn.Module):
         latent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """推理前向：无梯度、无 dropout，其余与 forward 一致（Euler 采样用）。"""
-        return self._forward_impl(
-            x, T, text, text_mask, latent_mask, inference=True
-        )
+        return self._forward_impl(x, T, text, text_mask, latent_mask, inference=True)

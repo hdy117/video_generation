@@ -1,8 +1,9 @@
 # 07 — 训练与测试数据说明
 
-> 日期：2026-12-27
+> 日期：2026-12-27（2026-12-29 更新：新增固定 49 帧裁剪 cache 与训练/eval 规则）
 > 描述 UCF101-51VA 数据从 raw parquet → processed → latent/text cache 的全流程。
-> 当前规则：**train 与 test 都按可变长度 T=4k+1（37 ≤ T ≤ 121，最长 121 帧 / 31 个 latent 帧）预处理与编码**。
+> 预处理/可变长度 cache 规则：**train 与 test 都按可变长度 T=4k+1（37 ≤ T ≤ 121，最长 121 帧 / 31 个 latent 帧）预处理与编码**（§1–§5）。
+> **训练与 eval 统一使用 49 帧视频配置**（§7）：从可变长度 clip 裁剪 49 帧窗口（stride 28 帧，重叠 21 帧 ≤ 窗口一半）生成固定长度 latent cache；模型 `latent_frames=13`。
 
 ## 1. 总览
 
@@ -151,10 +152,14 @@ PYTHONPATH=. python scripts/cache_latents.py --config configs/latent_cache.json
   - `TestLossTracker` 预置的 GPU 子集也带 `latent_mask`；
   - `sample_class` 使用 `model.config` 的 latent shape（`16×31×15×20`）从噪声生成，
     VAE decode 得到 121 帧视频（12.1 s @10 fps），26 步 Euler/CFG 评估不变。
-- **模型配置要求**：输入 latent 区域最大 31 帧，所以新训练/eval 模型配置需设
-  `latent_frames = 31`（已有 `configs/model_dit_d768_h12_kv6_l31.json` 与
-  `..._t50_l31.json`，patch 1×2×2 时 token 网格 `31×8×10=2480`，patch_dim=64）。
-  旧的 `latent_frames=13` 配置仅供旧 49 帧数据/旧 checkpoint 使用，不再匹配当前 data cache。
+- **模型配置要求**：可变长度 cache（§4）下输入 latent 区域最大 31 帧，所以使用可变长度
+  cache 训练/eval 的模型配置需设 `latent_frames = 31`（已有
+  `configs/model_dit_d768_h12_kv6_l31.json` 与 `..._t50_l31.json`，patch 1×2×2 时
+  token 网格 `31×8×10=2480`，patch_dim=64）。
+  **2026-12-29 起训练 / test / eval / 采样统一改用固定 49 帧配置（§7）**：模型配置
+  `latent_frames = 13`（如 `configs/model_dit_d768_h12_kv6_t50_patch1x1.json`，patch 1×1×1
+  → tokens 3900），数据用 §7 的 49 帧 crop cache；可变长度 cache 与 `latent_frames=31`
+  配置保留给旧实验（exp_007–exp_010）复现。
 
 ## 6. 注意事项 / 已知限制
 
@@ -168,3 +173,95 @@ PYTHONPATH=. python scripts/cache_latents.py --config configs/latent_cache.json
    `train_var_meta.json` / `test_var_meta.json` 与 `cache_meta.json`。
 5. 评估计算量明显增加：tokens 1040→2480（patch 2×2）、VAE decode 49→121 帧，
    全类评估与 test flow loss 耗时约 2.4×；训练显存/时间也相应增加。
+
+## 7. 固定 49 帧训练 / eval 配置（2026-12-29 起）
+
+**规则：训练、test、eval、采样统一使用 49 帧视频（latent 13 帧）。** 由可变长度 clip
+裁剪得到 49 帧窗口，避免 exp_010 中「训练 clip 的有效 latent 帧中位数 14.5、生成固定 31 帧」
+导致的长帧监督稀疏问题。
+
+### 7.1 裁剪规则
+
+- 窗口 `window_frames = 49`（满足 Wan VAE `T % 4 == 1`，latent 13 帧）；起点
+  `0, stride, 2*stride, ...`，`stride_frames = 28`（视频帧）→ **相邻 crop 重叠
+  `49 - 28 = 21` 帧（42.9%），满足「同一视频裁剪最多重叠一半」（≤ 49/2 = 24.5 帧）**。
+  约束在代码中强制校验（`vg/data/crop_cache.py::crop_starts`）：`overlap * 2 > window_frames`
+  直接抛 `ValueError`（如 stride 24 → 重叠 25 帧会被拒绝）。
+- 只保留 `T >= 49` 的 clip（T < 49 无 crop）；每个 crop `[start : start+49]` **独立**经
+  frozen Wan2.1 VAE encode 成 latent `[16, 13, 15, 20]` fp16。注意 Wan VAE 是 causal 的，
+  对长 clip 的缓存 latent 做时间切片 ≠ 重新 encode 该 49 帧窗口（k>0 时 PSNR 约低 2–3 dB），
+  所以按窗口重新 encode，而不是切片。
+- 实现：`vg/data/crop_cache.py::CropLatentCachePipeline`；脚本 `scripts/cache_latent_crops.py`。
+- 输出目录（可直接作为 `data_dir` 给 `LatentDataset` / 训练 / eval）：
+
+| 文件 | 形状 / dtype | 说明 |
+|---|---|---|
+| `latents_{split}.npy` | `[N_crops, 16, 13, 15, 20]` fp16 | 每个 crop 一个 49 帧 latent |
+| `latent_lengths_{split}.npy` | `[N_crops]` int32 | 全部 = 13（定长） |
+| `{split}_labels.npy` | `[N_crops]` int64 | 源 clip 的类别 |
+| `{split}_crop_clip_index.npy` | `[N_crops]` int64 | crop 来自 `{split}.npy` 的哪一行 clip |
+| `{split}_crop_start_frame.npy` | `[N_crops]` int64 | crop 在源 clip 内的起始视频帧（0/28/56/...） |
+| `text_embeds.npy` / `text_mask.npy` / `text_index.json` | 同 §4 | 从 base cache（`data/latents/ucf101_51va/`）复制 |
+| `cache_meta.json` | — | `kind="crop_latent_cache"`、window/stride/overlap、split_counts、crops_per_clip_histogram 等 |
+
+### 7.2 数据需求（49 帧配置）
+
+**每个 49 帧 crop 作为一个训练 / 测试样本（clip）**，两类数据：
+
+1. **正式训练与测试：全部 51 类**的 49 帧 crop（`data/latents/ucf101_51va_49f_s28/`，
+   不加 `--classes`）：
+
+| split | 源 clip 数 | T≥49 的 clip 数 | crops 数 | 每 clip crop 数分布（0/1/2/3） |
+|---|---|---|---|---|
+| train | 4,194 | 3,352 | **5,859** | 842 / 1,566 / 1,065 / 721 |
+| test | 1,635 | 1,276 | **2,178** | 359 / 628 / 394 / 254 |
+
+```bash
+PYTHONPATH=. python scripts/cache_latent_crops.py \
+  --output-dir data/latents/ucf101_51va_49f_s28 \
+  --window-frames 49 --stride-frames 28 --splits train,test --batch-size 8
+```
+
+2. **Smoke 实验：5 类 × 10 clips = 50 clips**，每个 clip 都是 49 帧（`exp_012`）：
+   从 5 类 49 帧 crop cache（`data/latents/ucf101_51va_49f_s28_5cls/`，见下）中每类取
+   前 10 条 T≥49 的**不同源 clip** 的 `start=0` crop（50 个不同源 clip，每类 10 条），
+   用 `INDICES` 显式指定 50 个 crop 行号；eval 仍是这 5 类（test 186 crops）。
+
+5 类 49 帧 crop cache（`data/latents/ucf101_51va_49f_s28_5cls/`，供 smoke 子集 / 5 类实验用）：
+类别 0,1,2,3,4；window 49 帧 / stride 28 帧 / overlap 21 帧（42.9%）。
+
+| split | 源 clip 数 | T≥49 的 clip 数 | crops 数 | 每类 crops（0/1/2/3/4） | 每 clip crop 数分布（0/1/2/3） |
+|---|---|---|---|---|---|
+| train | 428 | 307 | **448** | 114 / 90 / 113 / 95 / 36 | 121 / 189 / 95 / 23 |
+| test | 169 | 126 | **186** | 52 / 42 / 34 / 47 / 11 | 43 / 81 / 30 / 15 |
+
+```bash
+PYTHONPATH=. python scripts/cache_latent_crops.py \
+  --output-dir data/latents/ucf101_51va_49f_s28_5cls --classes 0,1,2,3,4 \
+  --window-frames 49 --stride-frames 28 --splits train,test --batch-size 8
+```
+
+- exp_012 smoke 的 50 个 crop 行号（`INDICES`，每类 10 个不同源 clip、start=0）：
+  `[0,1,3,6,7,9,11,13,15,16, 114,115,117,120,123,125,127,129,130,132,
+  204,207,210,213,216,217,219,221,222,223, 317,319,320,322,323,325,326,327,328,329,
+  412,413,414,415,416,418,419,420,421,422]`。
+
+### 7.3 训练 / test / eval 如何使用 49 帧配置
+
+- **模型配置**：`configs/model_dit_d768_h12_kv6_t50_patch1x1.json`（`latent_frames=13`，
+  patch 1×1×1，tokens = 13×15×20 = **3,900**，130.05M 参数；对应 `t_total=50`）。
+- **训练**：`LatentDataset` 直接读 49 帧 crop cache（所有样本 `valid_frames=13`，无 padding，
+  不走 `latent_mask` 路径）；`train_dit.py --config ...` 或实验脚本。
+- **test flow loss / test_loss 曲线**：同一 49 帧 crop cache 的 `test` split（全量 51 类 2,178 crops；
+  5 类 186 crops）；`TestLossTracker` 的 16 条子集也从其中均匀抽取。
+- **eval 采样**：`DiTEvaluator.sample_class` 用模型配置的 latent shape `16×13×15×20` 从噪声采样
+  → VAE decode 得到 **49 帧视频**（4.9 s @10 fps）；eval 类别 = 训练用到的类别（全量实验 51 类；
+  smoke 5 类），canonical prompt，seed = `config.seed + class_index`，Euler 25 步、CFG 4.0
+  （可用 `--guidance-scale` 改）。
+- **性能参考**（RTX 5080 Laptop，bs16，bf16）：3,900 tokens 单步训练 ~3.2 s（含每步
+  test loss 前向 ~0.7 s），peak VRAM ~5.6 GB；exp_010 的 9,300 tokens 为 ~18 s/step。
+- **49 帧实验**：
+  - `exp_011_*`：5 类 49 帧 crop cache 全部 448 crops（非 50 clip 子集），bs16、400 步、warmup 40、
+    lr 3e-4 cosine、eta_min=1e-4。
+  - `exp_012_dit_custom_smoke_5cls50clip_49frame_*`：**5 类 50 clip smoke**（每类 10 条不同源 clip，
+    每个 clip 是 49 帧 crop，`INDICES` 见 §7.2），其余同 exp_011。
